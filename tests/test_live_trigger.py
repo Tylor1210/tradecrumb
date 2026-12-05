@@ -162,3 +162,39 @@ class TestBuyingPower:
         trigger.enter_new_trades(WHEN)
 
         assert seen == [1500.0, 500.0]
+
+
+def test_refresh_derives_notional_qty_and_drops_a_dead_order(tmp_path):
+    from datetime import datetime as real_datetime
+
+    from signal_engine.paper_trading.tracker import TradeTracker
+
+    tracker = TradeTracker(tmp_path / "paper.db")
+    now = real_datetime(2026, 12, 7, 10, 0)
+    tracker.log_entry(
+        ticker="AAPL", signal_date=now, entry_date=now, entry_price=None, qty=0, notional=1000,
+        recommendation="BUY", composite_score=0.8, signal_breakdown={}, hold_period="intraday",
+        trade_id="live-1", client_order_id="cd-1",
+    )
+    tracker.log_entry(
+        ticker="MSFT", signal_date=now, entry_date=now, entry_price=None, qty=0, notional=1000,
+        recommendation="BUY", composite_score=0.8, signal_breakdown={}, hold_period="intraday",
+        trade_id="dead-1", client_order_id="cd-2",
+    )
+    trigger = _make_trigger()
+    trigger.tracker = tracker
+
+    def lookup(cid):
+        if cid == "cd-1":
+            return {"filled_avg_price": 40.0, "qty": None, "notional": 1000.0, "status": "filled"}
+        return {"filled_avg_price": None, "qty": None, "status": "expired"}
+
+    trigger.broker.get_order_by_client_id.side_effect = lookup
+    trigger._refresh_pending_entries()
+
+    filled = tracker.get_trade("live-1")
+    assert filled["entry_price"] == 40
+    assert filled["qty"] == 25
+    assert filled["status"] == "OPEN"
+    assert tracker.get_trade("dead-1")["status"] == "CANCELED"
+    assert all(row["trade_id"] != "dead-1" for row in tracker.get_open_trades())

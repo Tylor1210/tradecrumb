@@ -24,6 +24,7 @@ from signal_engine.paper_trading.orders import (
     order_is_dead,
     place_order,
     require_fill_price,
+    share_qty,
 )
 
 logger = logging.getLogger(__name__)
@@ -357,8 +358,11 @@ class LiveDayTradeTrigger:
             except Exception as exc:
                 logger.warning("fill refresh failed for %s: %s", trade.get("ticker"), exc)
                 continue
+            if order_is_dead(order) and not require_fill_price(order):
+                self.tracker.abandon_open(trade["trade_id"], "entry order ended without a fill")
+                continue
             price = require_fill_price(order)
-            qty = float((order or {}).get("qty") or 0)
+            qty = share_qty(order, trade.get("notional"))
             if not price or qty <= 0:
                 continue
             self.tracker.update_fill(trade["trade_id"], price, qty, round(qty * price, 2))

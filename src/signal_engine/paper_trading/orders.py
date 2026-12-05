@@ -86,6 +86,30 @@ def place_order(broker, make_submit: Callable[[str], dict], base_id: str, attemp
     return last
 
 
+def share_qty(order: Optional[dict], notional: Optional[float] = None) -> float:
+    """Shares filled. Notional orders often omit qty and only send filled_qty, or neither."""
+    if not order:
+        return 0.0
+    for key in ("filled_qty", "qty"):
+        raw = order.get(key)
+        if raw in (None, ""):
+            continue
+        try:
+            amount = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if amount > 0:
+            return amount
+    price = require_fill_price(order)
+    basis = order.get("notional") if order.get("notional") else notional
+    if price and basis:
+        try:
+            return float(basis) / price
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
 def require_fill_price(order: Optional[dict]) -> Optional[float]:
     """Real fill price, or None. Never substitutes 0."""
     if not order:

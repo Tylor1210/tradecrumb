@@ -37,6 +37,7 @@ from signal_engine.paper_trading.orders import (
     order_is_dead,
     place_order,
     require_fill_price,
+    share_qty,
     weekend_entry_id,
     weekend_exit_id,
 )
@@ -271,6 +272,7 @@ class WeeklyCycle:
         trade_size = self.ws_cfg.get("execution", {}).get("fixed_trade_size", 1000.0)
         week = self.tracker.get_week_signals(ws_str)
         taken = sum(1 for s in week if s["status"] in ("SUBMITTED", "CLOSED"))
+        reserved = 0  # working orders this pass; they are not a filled position yet
         n = 0
         for s in week:
             if s["status"] != "TRIGGERED":
@@ -291,8 +293,9 @@ class WeeklyCycle:
                 self.tracker.skip_signal(s["signal_id"], f"stale: signal bar is {age:.0f} min old (limit {limit})")
                 self.log(f"skip: {s['ticker']} {s['direction']} — stale ({age:.0f} min old)")
                 continue
-            if taken >= self.cfg["max_new_positions_per_week"]:
-                self.tracker.skip_signal(s["signal_id"], "weekly position cap reached")
+            if taken + reserved >= self.cfg["max_new_positions_per_week"]:
+                # Leave it TRIGGERED. A working order that never fills must not burn the slot for good.
+                self.log(f"skip: {s['ticker']} — weekly position cap reached")
                 continue
             import json as _json
             decision = self.policy.evaluate(s["direction"], _json.loads(s["regime_json"]) if s.get("regime_json") else None)
@@ -308,14 +311,19 @@ class WeeklyCycle:
                     self.log(f"skip: {s['ticker']} {s['direction']} — {reason}")
                     continue
             submitted = self._submit(s, notional, decision.size_mult)
-            if submitted:
+            if not submitted:
+                continue
+            filled = (not isinstance(submitted, dict)) or bool(require_fill_price(submitted))
+            if filled:
                 taken += 1
                 n += 1
-                if isinstance(submitted, dict) and submitted.get("newly_sent") and self._account is not None:
-                    try:
-                        self._account["buying_power"] = float(self._account["buying_power"]) - float(notional)
-                    except (KeyError, TypeError, ValueError):
-                        pass
+            else:
+                reserved += 1
+            if isinstance(submitted, dict) and submitted.get("newly_sent") and self._account is not None:
+                try:
+                    self._account["buying_power"] = float(self._account["buying_power"]) - float(notional)
+                except (KeyError, TypeError, ValueError):
+                    pass
         return n
 
     def _entry_ids(self, signal_id: str):
@@ -358,7 +366,7 @@ class WeeklyCycle:
         price = require_fill_price(order)
         if not price:
             return False
-        qty = float(order.get("qty") or 0)
+        qty = share_qty(order)
         if qty <= 0:
             return False
         self.tracker.submit_signal(
@@ -369,8 +377,9 @@ class WeeklyCycle:
         return True
 
     def _entry_order_pending(self, signal: dict) -> bool:
+        """Working, or filled but not written locally yet. Either way it must not be marked stale."""
         order = self._find_entry_order(signal)
-        return bool(order) and not order_is_dead(order) and not require_fill_price(order)
+        return bool(order) and not order_is_dead(order)
 
     def _submit(self, s: dict, notional: float, size_mult: float):
         price = s["trigger_price"]
@@ -398,7 +407,7 @@ class WeeklyCycle:
                     return False
                 self.log(f"submit {s['ticker']}: order working, waiting for a fill price")
                 return order
-            qty = order.get("qty") or sized_qty or (notional / entry)
+            qty = share_qty(order, notional) or sized_qty or (notional / entry)
             self.tracker.submit_signal(
                 s["signal_id"], qty=float(qty or 0), notional=round(float(qty or 0) * entry, 2),
                 broker_trade_id=order.get("id", ""), entry_price=entry, size_mult=size_mult,

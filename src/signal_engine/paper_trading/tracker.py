@@ -178,6 +178,20 @@ class TradeTracker:
             logger.info("Trade entry logged: %s %s awaiting fill", ticker, trade_id[:8])
         return trade_id
 
+    def abandon_open(self, trade_id: str, notes: str) -> None:
+        """Drop an OPEN row whose broker order ended without a fill, so it stops using a slot."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                UPDATE trades
+                SET status = 'CANCELED', notes = ?
+                WHERE trade_id = ? AND status = 'OPEN'
+                  AND (entry_price IS NULL OR entry_price = 0)
+                """,
+                (notes, trade_id),
+            )
+            conn.commit()
+
     def update_fill(self, trade_id: str, entry_price: float, qty: float, notional: float) -> None:
         """Fill in a price that was not known when the order was accepted."""
         with sqlite3.connect(self.db_path) as conn:

@@ -138,6 +138,48 @@ def test_trigger_submits_fresh_signal_on_monday(tmp_path, monkeypatch):
     assert orders == ["AAPL"]
 
 
+def test_notional_fill_without_qty_is_recorded(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly_cycle, "RegimeStore", lambda: None)
+    tracker = WeekendSwingTracker(tmp_path / "w.db")
+    signal = _signal()
+    signal.date = et("2026-11-23 09:00")  # older than the 45-minute stale limit at 11:00
+    sid = tracker.log_triggered_signal(signal, "2026-11-23")
+    cyc = weekly_cycle.WeeklyCycle({}, {}, None, None, None, tracker, log=lambda _m: None, governance=None)
+    cyc._broker = MagicMock()
+    cyc._broker.get_order_by_client_id.return_value = {
+        "id": "ord", "filled_avg_price": 50.0, "qty": None, "filled_qty": None,
+        "notional": 1000.0, "status": "filled",
+    }
+    cyc._auto_submit("2026-11-23", et("2026-11-23 11:00"))
+    row = tracker.get_signal(sid)
+    assert row["status"] == "SUBMITTED"
+    assert row["qty"] == 20
+    assert row["entry_price"] == 50
+
+
+def test_pending_order_does_not_burn_the_weekly_slot(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly_cycle, "RegimeStore", lambda: None)
+    tracker = WeekendSwingTracker(tmp_path / "w.db")
+    first = _signal()
+    first.date = et("2026-11-23 10:00")
+    second = _signal("MSFT")
+    second.date = et("2026-11-23 10:05")
+    sid_a = tracker.log_triggered_signal(first, "2026-11-23")
+    sid_b = tracker.log_triggered_signal(second, "2026-11-23")
+    calls = []
+    cyc = weekly_cycle.WeeklyCycle(
+        {"weekly_cycle": {"max_new_positions_per_week": 1}}, {}, None, None, None, tracker,
+        log=lambda _m: None, governance=None,
+    )
+    cyc._submit = lambda s, notional, mult: calls.append(s["ticker"]) or {
+        "newly_sent": True, "status": "accepted", "filled_avg_price": None,
+    }
+    cyc._auto_submit("2026-11-23", et("2026-11-23 10:30"))
+    assert calls == ["AAPL"]
+    assert tracker.get_signal(sid_a)["status"] == "TRIGGERED"
+    assert tracker.get_signal(sid_b)["status"] == "TRIGGERED"
+
+
 def test_budget_skip_leaves_the_signal_triggered(tmp_path, monkeypatch):
     cyc, tracker, sid, orders = _cycle(tmp_path, monkeypatch)
 

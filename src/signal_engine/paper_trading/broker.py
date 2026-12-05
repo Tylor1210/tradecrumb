@@ -275,8 +275,11 @@ class PaperTradingBroker:
             "symbol": order.symbol,
             "side": str(order.side),
             "order_type": str(order.order_type) if hasattr(order, "order_type") else "market",
-            "qty": float(order.qty) if order.qty else None,
-            "notional": float(order.notional) if order.notional else None,
+            "qty": float(order.qty) if getattr(order, "qty", None) else (
+                float(order.filled_qty) if getattr(order, "filled_qty", None) else None
+            ),
+            "filled_qty": float(order.filled_qty) if getattr(order, "filled_qty", None) else None,
+            "notional": float(order.notional) if getattr(order, "notional", None) else None,
             "status": str(order.status),
             "submitted_at": order.submitted_at.isoformat() if order.submitted_at else None,
             "filled_at": order.filled_at.isoformat() if order.filled_at else None,
