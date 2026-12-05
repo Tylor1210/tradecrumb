@@ -53,3 +53,14 @@ dev = [
     "pytest>=7.4.0",
     "pytest-cov>=4.1.0",
 ]
+
+[tool.uv]
+# polygon-api-client caps certifi below 2026. The override keeps the
+# certificate bundle current; urllib3 and msgpack are ordinary floors.
+override-dependencies = [
+    "certifi>=2026.10.18",
+]
+constraint-dependencies = [
+    "urllib3>=2.8.0",
+    "msgpack>=1.2.3",
+]

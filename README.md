@@ -115,7 +115,9 @@ uv run signal-engine paper --dry-run
 uv run signal-engine paper
 ```
 
-All trades are logged to `data/paper_trades.db` (SQLite). Columns: `ticker`, `entry_date`, `entry_price`, `exit_date`, `exit_price`, `outcome_pct`, `signal_breakdown_json`.
+All trades are logged to `data/paper_trades.db` (SQLite). Columns include `ticker`, `strategy` (default `composite_day`), `entry_date`, `entry_price`, `exit_date`, `exit_price`, `outcome_pct`, dollar P&L, and `signal_breakdown_json`.
+
+To leave the paper lanes running on the Mac mini, see [docs/unattended-mac.md](docs/unattended-mac.md).
 
 ### LEAPS Screener
 

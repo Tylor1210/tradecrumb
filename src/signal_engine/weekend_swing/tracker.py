@@ -22,6 +22,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from signal_engine.paper_trading.pnl import dollar_pnl
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_DB_PATH = Path("data/weekend_swing.db")
@@ -85,6 +87,7 @@ class WeekendSwingTracker:
         "regime_json": "TEXT",   # MarketRegime.to_dict() as of the trigger
         "size_mult": "REAL",     # regime-policy size multiplier applied at submit
         "skip_reason": "TEXT",
+        "pnl_dollars": "REAL",   # notional * outcome_pct / 100; shorts use qty * price
     }
 
     def _init_db(self) -> None:
@@ -95,7 +98,25 @@ class WeekendSwingTracker:
             for col, typ in self._MIGRATIONS.items():
                 if col not in have:
                     conn.execute(f"ALTER TABLE weekend_signals ADD COLUMN {col} {typ}")
+            self._backfill_pnl(conn)
             conn.commit()
+
+    @staticmethod
+    def _backfill_pnl(conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            """
+            SELECT signal_id, notional, outcome_pct, qty, entry_price, direction
+            FROM weekend_signals
+            WHERE outcome_pct IS NOT NULL AND pnl_dollars IS NULL
+            """
+        ).fetchall()
+        for signal_id, notional, outcome_pct, qty, entry_price, direction in rows:
+            pnl = dollar_pnl(
+                notional, outcome_pct, qty, entry_price, is_short=(direction == "short"),
+            )
+            conn.execute(
+                "UPDATE weekend_signals SET pnl_dollars = ? WHERE signal_id = ?", (pnl, signal_id),
+            )
 
     # ── Scan results (replaced per week) ────────────────────────────────────
 
@@ -224,17 +245,22 @@ class WeekendSwingTracker:
                 logger.warning("Cannot close signal %s — not found or never submitted", signal_id)
                 return None
             entry_price, direction = float(row[0]), row[1]
+            sizing = conn.execute(
+                "SELECT qty, notional FROM weekend_signals WHERE signal_id = ?", (signal_id,)
+            ).fetchone()
+            qty, notional = sizing if sizing else (None, None)
             raw_pct = (exit_price - entry_price) / entry_price * 100 if entry_price else 0.0
             outcome_pct = -raw_pct if direction == "short" else raw_pct
+            pnl = dollar_pnl(notional, outcome_pct, qty, entry_price, is_short=(direction == "short"))
 
             conn.execute(
                 """
                 UPDATE weekend_signals
                 SET status = 'CLOSED', exit_date = ?, exit_price = ?, exit_reason = ?,
-                    outcome_pct = ?, closed_at = ?
+                    outcome_pct = ?, pnl_dollars = ?, closed_at = ?
                 WHERE signal_id = ?
                 """,
-                (exit_date.isoformat(), exit_price, exit_reason, round(outcome_pct, 4),
+                (exit_date.isoformat(), exit_price, exit_reason, round(outcome_pct, 4), pnl,
                  datetime.now().isoformat(), signal_id),
             )
             conn.commit()

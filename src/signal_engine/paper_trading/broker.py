@@ -15,7 +15,7 @@ not your live brokerage account.
 
 import logging
 import os
-from datetime import datetime
+import time
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 # Safety constant — this URL is what alpaca-py uses when paper=True
 _PAPER_BASE_URL = "https://paper-api.alpaca.markets"
 
+# Market orders fill asynchronously. Poll a few times so the stored price
+# is the broker's filled_avg_price rather than a zero placeholder.
+_FILL_ATTEMPTS = 8
+_FILL_DELAY_SEC = 0.25
+
 
 class PaperTradingBroker:
     """
@@ -37,7 +42,8 @@ class PaperTradingBroker:
       - submit_market_buy()    — paper market buy
       - submit_market_sell()   — paper market sell
       - get_positions()        — current open positions
-      - close_position()       — close a specific position
+      - close_opened_qty()     — close only the shares one lane opened
+      - close_position()       — close every share of a symbol (do not use from a lane)
 
     All methods use the paper endpoint. No live order routing ever occurs.
     """
@@ -62,6 +68,8 @@ class PaperTradingBroker:
         self._MarketOrderRequest = MarketOrderRequest
         self._OrderSide = OrderSide
         self._TimeInForce = TimeInForce
+        self._fill_attempts = _FILL_ATTEMPTS
+        self._fill_delay_sec = _FILL_DELAY_SEC
 
         logger.info("Paper trading broker initialized (endpoint: %s)", _PAPER_BASE_URL)
 
@@ -84,54 +92,36 @@ class PaperTradingBroker:
         symbol: str,
         notional: Optional[float] = None,
         qty: Optional[float] = None,
+        client_order_id: Optional[str] = None,
     ) -> dict:
         """
         Submit a paper market buy order.
 
         Provide either notional (dollar amount) or qty (shares).
+        `client_order_id` is sent through so a repeat submit is rejected.
         """
         if notional is None and qty is None:
             raise ValueError("Provide either notional (dollars) or qty (shares)")
-
-        kwargs: dict = {
-            "symbol": symbol,
-            "side": self._OrderSide.BUY,
-            "time_in_force": self._TimeInForce.DAY,
-        }
-        if notional is not None:
-            kwargs["notional"] = round(notional, 2)
-        else:
-            kwargs["qty"] = qty
-
-        request = self._MarketOrderRequest(**kwargs)
-
-        logger.info(
-            "Submitting paper BUY: %s notional=$%s qty=%s",
-            symbol, notional, qty,
+        return self._submit_market(
+            symbol, self._OrderSide.BUY, notional=notional, qty=qty, client_order_id=client_order_id,
         )
-        order = self._client.submit_order(request)
-        return self._order_to_dict(order)
 
     def submit_market_sell(
         self,
         symbol: str,
         qty: float,
+        client_order_id: Optional[str] = None,
     ) -> dict:
-        """Submit a paper market sell order for a specified quantity (closing a long)."""
-        request = self._MarketOrderRequest(
-            symbol=symbol,
-            qty=qty,
-            side=self._OrderSide.SELL,
-            time_in_force=self._TimeInForce.DAY,
+        """Submit a paper market sell for a specified quantity (closing a long)."""
+        return self._submit_market(
+            symbol, self._OrderSide.SELL, qty=qty, client_order_id=client_order_id,
         )
-        logger.info("Submitting paper SELL: %s qty=%s", symbol, qty)
-        order = self._client.submit_order(request)
-        return self._order_to_dict(order)
 
     def submit_market_short(
         self,
         symbol: str,
         qty: float,
+        client_order_id: Optional[str] = None,
     ) -> dict:
         """
         Open a paper short position (a sell order with no existing long position).
@@ -141,15 +131,100 @@ class PaperTradingBroker:
         paper account. Requires whole-share qty; Alpaca does not support
         notional (fractional) orders on the sell side.
         """
-        request = self._MarketOrderRequest(
-            symbol=symbol,
-            qty=qty,
-            side=self._OrderSide.SELL,
-            time_in_force=self._TimeInForce.DAY,
+        return self._submit_market(
+            symbol, self._OrderSide.SELL, qty=qty, client_order_id=client_order_id,
         )
-        logger.info("Submitting paper SHORT: %s qty=%s", symbol, qty)
-        order = self._client.submit_order(request)
-        return self._order_to_dict(order)
+
+    def close_opened_qty(
+        self,
+        symbol: str,
+        qty: float,
+        direction: str,
+        client_order_id: Optional[str] = None,
+    ) -> dict:
+        """
+        Close only the shares this lane opened.
+
+        A long is closed with a sell of `qty`. A short is closed with a buy of
+        `qty`. This does not call close_position, which would flatten every
+        share of the symbol, including another lane's lot.
+        """
+        amount = float(qty or 0)
+        if amount <= 0:
+            raise ValueError(f"refusing to close {symbol}: this lane opened qty {qty}")
+        side = (direction or "").lower()
+        if side in {"short", "sell"}:
+            return self._submit_market(
+                symbol, self._OrderSide.BUY, qty=amount, client_order_id=client_order_id,
+            )
+        if side in {"long", "buy"}:
+            return self._submit_market(
+                symbol, self._OrderSide.SELL, qty=amount, client_order_id=client_order_id,
+            )
+        raise ValueError(f"unknown direction {direction!r}")
+
+    def _submit_market(
+        self,
+        symbol: str,
+        side,
+        notional: Optional[float] = None,
+        qty: Optional[float] = None,
+        client_order_id: Optional[str] = None,
+    ) -> dict:
+        kwargs: dict = {
+            "symbol": symbol,
+            "side": side,
+            "time_in_force": self._TimeInForce.DAY,
+        }
+        if client_order_id:
+            kwargs["client_order_id"] = client_order_id
+        if notional is not None:
+            kwargs["notional"] = round(float(notional), 2)
+        else:
+            kwargs["qty"] = qty
+        request = self._MarketOrderRequest(**kwargs)
+        logger.info(
+            "Submitting paper order: %s side=%s notional=%s qty=%s client_order_id=%s",
+            symbol, side, notional, qty, client_order_id,
+        )
+        return self._with_fill(self._client.submit_order(request))
+
+    def _with_fill(self, order) -> dict:
+        """Return the order dict, polling until filled_avg_price is present."""
+        result = self._order_to_dict(order)
+        if result.get("filled_avg_price"):
+            return result
+        order_id = result.get("id")
+        if not order_id:
+            return result
+        delay = getattr(self, "_fill_delay_sec", _FILL_DELAY_SEC)
+        attempts = getattr(self, "_fill_attempts", _FILL_ATTEMPTS)
+        last = result
+        for _ in range(attempts):
+            if delay:
+                time.sleep(delay)
+            try:
+                last = self._order_to_dict(self._client.get_order_by_id(order_id))
+            except Exception as exc:
+                logger.warning("fill poll failed for %s: %s", order_id, exc)
+                continue
+            if last.get("filled_avg_price"):
+                return last
+            status = str(last.get("status") or "").lower()
+            if any(word in status for word in ("cancel", "reject", "expire")):
+                return last
+        return last
+
+    def get_order_by_client_id(self, client_order_id: str) -> Optional[dict]:
+        """Load an order already accepted under this client_order_id, if the broker has it."""
+        getter = getattr(self._client, "get_order_by_client_id", None)
+        if getter is None or not client_order_id:
+            return None
+        try:
+            return self._with_fill(getter(client_order_id))
+        except Exception as exc:
+            logger.warning("could not load order %s: %s", client_order_id, exc)
+            return None
 
     def get_positions(self) -> list[dict]:
         """Return all current open positions in the paper account."""
@@ -174,10 +249,15 @@ class PaperTradingBroker:
         ]
 
     def close_position(self, symbol: str) -> dict:
-        """Close an entire position for a symbol."""
-        logger.info("Closing paper position: %s", symbol)
+        """
+        Close every share of a symbol in the paper account.
+
+        Lanes must use close_opened_qty instead. This flattens the symbol,
+        which would also close a position opened by the other lane.
+        """
+        logger.info("Closing entire paper position: %s", symbol)
         order = self._client.close_position(symbol)
-        return self._order_to_dict(order)
+        return self._with_fill(order)
 
     def get_open_orders(self) -> list[dict]:
         """Return all open (pending) orders."""
@@ -195,8 +275,11 @@ class PaperTradingBroker:
             "symbol": order.symbol,
             "side": str(order.side),
             "order_type": str(order.order_type) if hasattr(order, "order_type") else "market",
-            "qty": float(order.qty) if order.qty else None,
-            "notional": float(order.notional) if order.notional else None,
+            "qty": float(order.qty) if getattr(order, "qty", None) else (
+                float(order.filled_qty) if getattr(order, "filled_qty", None) else None
+            ),
+            "filled_qty": float(order.filled_qty) if getattr(order, "filled_qty", None) else None,
+            "notional": float(order.notional) if getattr(order, "notional", None) else None,
             "status": str(order.status),
             "submitted_at": order.submitted_at.isoformat() if order.submitted_at else None,
             "filled_at": order.filled_at.isoformat() if order.filled_at else None,

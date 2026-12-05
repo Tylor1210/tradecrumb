@@ -52,3 +52,17 @@ take_profit_pct: 10.0
 # ─────────────────────────────────────────────────
 trade_log_path: "data/paper_trades.db"   # SQLite database
 report_output_dir: "reports/paper/"      # daily summary reports
+
+# ─────────────────────────────────────────────────
+# MONTHLY PAPER BUDGET
+# Before each new order the engine checks equity, buying power, and
+# month-to-date realized loss. A new entry is skipped when the remaining
+# loss budget divided by the remaining weekdays in the month is smaller
+# than the trade. That keeps the paper account from using the whole loss
+# allowance in the first sessions of the month.
+# monthly_risk_dollars: leave null to use 10% of equity recorded the
+# first time that month is checked.
+# ─────────────────────────────────────────────────
+budget:
+  monthly_risk_dollars: null
+  max_open_notional: 20000

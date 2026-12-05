@@ -2,6 +2,7 @@
 
 import sqlite3
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
@@ -104,7 +105,7 @@ def _cycle(tmp_path, monkeypatch, signal_time="2026-11-23 10:00"):
     signal = _signal()
     signal.date = et(signal_time)  # bar timestamps are tz-aware UTC
     sid = tracker.log_triggered_signal(signal, "2026-11-23")
-    cyc = weekly_cycle.WeeklyCycle({}, {}, None, None, None, tracker, log=lambda msg: None)
+    cyc = weekly_cycle.WeeklyCycle({}, {}, None, None, None, tracker, log=lambda msg: None, governance=None)
     cyc.regime_snapshot = lambda *a, **k: None
     orders = []
     cyc._submit = lambda s, notional, mult: orders.append(s["ticker"]) or True
@@ -135,3 +136,122 @@ def test_trigger_submits_fresh_signal_on_monday(tmp_path, monkeypatch):
     cyc, _, _, orders = _cycle(tmp_path, monkeypatch)
     cyc.trigger(et("2026-11-23 10:30"))  # 15-min bar stamped 10:00 closed at 10:15
     assert orders == ["AAPL"]
+
+
+def test_notional_fill_without_qty_is_recorded(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly_cycle, "RegimeStore", lambda: None)
+    tracker = WeekendSwingTracker(tmp_path / "w.db")
+    signal = _signal()
+    signal.date = et("2026-11-23 09:00")  # older than the 45-minute stale limit at 11:00
+    sid = tracker.log_triggered_signal(signal, "2026-11-23")
+    cyc = weekly_cycle.WeeklyCycle({}, {}, None, None, None, tracker, log=lambda _m: None, governance=None)
+    cyc._broker = MagicMock()
+    cyc._broker.get_order_by_client_id.return_value = {
+        "id": "ord", "filled_avg_price": 50.0, "qty": None, "filled_qty": None,
+        "notional": 1000.0, "status": "filled",
+    }
+    cyc._auto_submit("2026-11-23", et("2026-11-23 11:00"))
+    row = tracker.get_signal(sid)
+    assert row["status"] == "SUBMITTED"
+    assert row["qty"] == 20
+    assert row["entry_price"] == 50
+
+
+def test_pending_order_does_not_burn_the_weekly_slot(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly_cycle, "RegimeStore", lambda: None)
+    tracker = WeekendSwingTracker(tmp_path / "w.db")
+    first = _signal()
+    first.date = et("2026-11-23 10:00")
+    second = _signal("MSFT")
+    second.date = et("2026-11-23 10:05")
+    sid_a = tracker.log_triggered_signal(first, "2026-11-23")
+    sid_b = tracker.log_triggered_signal(second, "2026-11-23")
+    calls = []
+    cyc = weekly_cycle.WeeklyCycle(
+        {"weekly_cycle": {"max_new_positions_per_week": 1}}, {}, None, None, None, tracker,
+        log=lambda _m: None, governance=None,
+    )
+    cyc._submit = lambda s, notional, mult: calls.append(s["ticker"]) or {
+        "newly_sent": True, "status": "accepted", "filled_avg_price": None,
+    }
+    cyc._auto_submit("2026-11-23", et("2026-11-23 10:30"))
+    assert calls == ["AAPL"]
+    assert tracker.get_signal(sid_a)["status"] == "TRIGGERED"
+    assert tracker.get_signal(sid_b)["status"] == "TRIGGERED"
+
+
+def test_budget_skip_leaves_the_signal_triggered(tmp_path, monkeypatch):
+    cyc, tracker, sid, orders = _cycle(tmp_path, monkeypatch)
+
+    class Deny:
+        def gate(self, *_args, **_kwargs):
+            return False, "pace: test"
+
+    cyc.governance = Deny()
+    cyc.trigger(et("2026-11-23 10:30"))
+    assert orders == []
+    assert tracker.get_signal(sid)["status"] == "TRIGGERED"
+
+
+def test_prior_week_position_closes_monday_not_saturday(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly_cycle, "RegimeStore", lambda: None)
+    tracker = WeekendSwingTracker(tmp_path / "w.db")
+    signal = _signal()
+    signal.date = et("2026-11-16 10:00")
+    sid = tracker.log_triggered_signal(signal, "2026-11-16")
+    tracker.submit_signal(sid, qty=5, notional=500, broker_trade_id="b", entry_price=100)
+    cyc = weekly_cycle.WeeklyCycle({}, {}, None, None, None, tracker, log=lambda _m: None, governance=None)
+    cyc._broker = MagicMock()
+    cyc._broker.close_opened_qty.return_value = {"filled_avg_price": 101.0, "id": "c", "status": "filled"}
+
+    skipped = cyc.manage(et("2026-11-21 10:00"))
+    assert skipped["skipped"] == "outside market hours"
+    assert tracker.get_signal(sid)["status"] == "SUBMITTED"
+    assert cyc.manage(et("2026-11-23 10:00"))["closed"] == 1
+    assert tracker.get_signal(sid)["status"] == "CLOSED"
+
+
+def test_monday_trigger_runs_a_missed_saturday_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly_cycle, "RegimeStore", lambda: None)
+    tracker = WeekendSwingTracker(tmp_path / "w.db")
+    cyc = weekly_cycle.WeeklyCycle({}, {}, None, None, None, tracker, log=lambda _m: None, governance=None)
+    called = {}
+
+    def fake_scan(now):
+        called["now"] = now
+        tracker.save_scan_results("2026-11-23", [])
+        return {"candidates": 0}
+
+    cyc.scan = fake_scan
+    result = cyc.trigger(et("2026-11-23 10:30"))
+    assert called and result["new"] == 0
+
+
+def test_trigger_outside_monday_does_not_backfill_the_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly_cycle, "RegimeStore", lambda: None)
+    tracker = WeekendSwingTracker(tmp_path / "w.db")
+    cyc = weekly_cycle.WeeklyCycle({}, {}, None, None, None, tracker, log=lambda _m: None, governance=None)
+
+    def boom(_now):
+        raise AssertionError("scan should not run")
+
+    cyc.scan = boom
+    assert cyc.trigger(et("2026-11-24 10:00")) == {"new": 0}
+
+
+def test_manage_skips_outside_market_hours(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly_cycle, "RegimeStore", lambda: None)
+    tracker = WeekendSwingTracker(tmp_path / "w.db")
+    cyc = weekly_cycle.WeeklyCycle({}, {}, None, None, None, tracker, log=lambda _m: None, governance=None)
+    cyc._close = lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("close"))
+    result = cyc.manage(et("2026-11-24 20:00"))
+    assert result["closed"] == 0
+    assert result["skipped"] == "outside market hours"
+
+
+def test_scan_skips_midweek(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly_cycle, "RegimeStore", lambda: None)
+    tracker = WeekendSwingTracker(tmp_path / "w.db")
+    cyc = weekly_cycle.WeeklyCycle({}, {}, None, None, None, tracker, log=lambda _m: None, governance=None)
+    result = cyc.scan(et("2026-11-25 10:00"))
+    assert result["skipped"] == "outside scan window"
