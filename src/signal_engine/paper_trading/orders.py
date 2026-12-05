@@ -44,14 +44,46 @@ def is_duplicate_client_order(exc: BaseException) -> bool:
 def submit_or_load(broker, submit: Callable[[], dict], client_order_id: str) -> dict:
     """Submit, or load the existing order when the id was already used."""
     try:
-        return submit()
+        order = dict(submit() or {})
+        order["newly_sent"] = True
+        order.setdefault("client_order_id", client_order_id)
+        return order
     except Exception as exc:
         if not is_duplicate_client_order(exc):
             raise
         existing = broker.get_order_by_client_id(client_order_id) if broker else None
         if not existing:
             raise
-        return existing
+        order = dict(existing)
+        order["newly_sent"] = False
+        order.setdefault("client_order_id", client_order_id)
+        return order
+
+
+def order_is_dead(order: Optional[dict]) -> bool:
+    """True when the broker will not fill this order."""
+    if not order:
+        return False
+    status = str(order.get("status") or "").lower()
+    return any(word in status for word in ("cancel", "reject", "expire", "suspend"))
+
+
+def place_order(broker, make_submit: Callable[[str], dict], base_id: str, attempts: int = 8) -> dict:
+    """
+    Submit `base_id`, or the next suffix when that order died without a fill.
+
+    A working or filled order is returned as-is so a later poll cannot open
+    a second position. A canceled or expired order burns its id forever, so
+    the next suffix is a new order.
+    """
+    last: dict = {}
+    for n in range(attempts):
+        cid = base_id if n == 0 else client_order_id(base_id, str(n + 1))
+        order = submit_or_load(broker, lambda cid=cid: make_submit(cid), cid)
+        last = order
+        if require_fill_price(order) or not order_is_dead(order):
+            return order
+    return last
 
 
 def require_fill_price(order: Optional[dict]) -> Optional[float]:

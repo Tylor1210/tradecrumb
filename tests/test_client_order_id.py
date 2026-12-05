@@ -7,6 +7,7 @@ from signal_engine.paper_trading.orders import (
     composite_entry_id,
     composite_exit_id,
     is_duplicate_client_order,
+    place_order,
     submit_or_load,
     weekend_entry_id,
     weekend_exit_id,
@@ -44,6 +45,26 @@ def test_duplicate_client_order_loads_the_existing_order():
     assert order["id"] == "existing"
     assert order["filled_avg_price"] == 12.5
     assert is_duplicate_client_order(RuntimeError("client_order_id must be unique"))
+
+
+def test_expired_order_is_replaced_with_a_new_id():
+    class Broker:
+        def __init__(self):
+            self.sent = []
+
+        def sell(self, cid):
+            self.sent.append(cid)
+            if cid == "cdx-t1":
+                raise RuntimeError("client_order_id must be unique")
+            return {"id": "new", "filled_avg_price": 10.0, "status": "filled", "qty": 1}
+
+        def get_order_by_client_id(self, cid):
+            return {"id": "old", "status": "expired", "filled_avg_price": None}
+
+    broker = Broker()
+    order = place_order(broker, broker.sell, "cdx-t1")
+    assert order["filled_avg_price"] == 10.0
+    assert broker.sent == ["cdx-t1", "cdx-t1-2"]
 
 
 def test_broker_source_stays_on_the_paper_endpoint():

@@ -88,7 +88,7 @@ class TestEnterNewTradesShort:
         entered = trigger.enter_new_trades(WHEN)
 
         assert entered == []
-        trigger.tracker.log_entry.assert_not_called()
+        assert trigger.tracker.log_entry.call_args.kwargs["entry_price"] is None
 
     def test_skips_short_when_trade_size_cant_buy_one_share(self, monkeypatch):
         trigger = _make_trigger()
@@ -137,3 +137,28 @@ class TestEnterNewTradesLimits:
         entered = trigger.enter_new_trades(datetime.now())
 
         assert entered == []
+
+
+class TestBuyingPower:
+    def test_later_order_sees_buying_power_already_spent(self, monkeypatch):
+        trigger = _make_trigger()
+        seen = []
+
+        def gate(strategy, notional, account, now=None):
+            seen.append(account["buying_power"])
+            return True, ""
+
+        trigger.governance = MagicMock()
+        trigger.governance.gate.side_effect = gate
+        trigger.broker.get_account.return_value = {"equity": 10000.0, "buying_power": 1500.0}
+        monkeypatch.setattr(
+            trigger, "_compute_signals",
+            lambda now: ([_report("AAPL", 0.9), _report("MSFT", 0.8)], {"AAPL": 100.0, "MSFT": 100.0}),
+        )
+        trigger.broker.submit_market_buy.return_value = {
+            "id": "order", "filled_avg_price": 100.0, "qty": 10, "status": "filled",
+        }
+
+        trigger.enter_new_trades(WHEN)
+
+        assert seen == [1500.0, 500.0]

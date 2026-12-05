@@ -2,6 +2,7 @@
 
 import sqlite3
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
@@ -135,6 +136,37 @@ def test_trigger_submits_fresh_signal_on_monday(tmp_path, monkeypatch):
     cyc, _, _, orders = _cycle(tmp_path, monkeypatch)
     cyc.trigger(et("2026-11-23 10:30"))  # 15-min bar stamped 10:00 closed at 10:15
     assert orders == ["AAPL"]
+
+
+def test_budget_skip_leaves_the_signal_triggered(tmp_path, monkeypatch):
+    cyc, tracker, sid, orders = _cycle(tmp_path, monkeypatch)
+
+    class Deny:
+        def gate(self, *_args, **_kwargs):
+            return False, "pace: test"
+
+    cyc.governance = Deny()
+    cyc.trigger(et("2026-11-23 10:30"))
+    assert orders == []
+    assert tracker.get_signal(sid)["status"] == "TRIGGERED"
+
+
+def test_prior_week_position_closes_monday_not_saturday(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly_cycle, "RegimeStore", lambda: None)
+    tracker = WeekendSwingTracker(tmp_path / "w.db")
+    signal = _signal()
+    signal.date = et("2026-11-16 10:00")
+    sid = tracker.log_triggered_signal(signal, "2026-11-16")
+    tracker.submit_signal(sid, qty=5, notional=500, broker_trade_id="b", entry_price=100)
+    cyc = weekly_cycle.WeeklyCycle({}, {}, None, None, None, tracker, log=lambda _m: None, governance=None)
+    cyc._broker = MagicMock()
+    cyc._broker.close_opened_qty.return_value = {"filled_avg_price": 101.0, "id": "c", "status": "filled"}
+
+    skipped = cyc.manage(et("2026-11-21 10:00"))
+    assert skipped["skipped"] == "outside market hours"
+    assert tracker.get_signal(sid)["status"] == "SUBMITTED"
+    assert cyc.manage(et("2026-11-23 10:00"))["closed"] == 1
+    assert tracker.get_signal(sid)["status"] == "CLOSED"
 
 
 def test_monday_trigger_runs_a_missed_saturday_scan(tmp_path, monkeypatch):

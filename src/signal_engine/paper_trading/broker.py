@@ -207,7 +207,7 @@ class PaperTradingBroker:
                 last = self._order_to_dict(self._client.get_order_by_id(order_id))
             except Exception as exc:
                 logger.warning("fill poll failed for %s: %s", order_id, exc)
-                return last
+                continue
             if last.get("filled_avg_price"):
                 return last
             status = str(last.get("status") or "").lower()

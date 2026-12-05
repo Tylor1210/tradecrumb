@@ -21,8 +21,9 @@ from zoneinfo import ZoneInfo
 from signal_engine.paper_trading.orders import (
     composite_entry_id,
     composite_exit_id,
+    order_is_dead,
+    place_order,
     require_fill_price,
-    submit_or_load,
 )
 
 logger = logging.getLogger(__name__)
@@ -167,11 +168,13 @@ class LiveDayTradeTrigger:
                 continue
             direction = "short" if trade.get("recommendation") == "SHORT" else "long"
             try:
-                order = submit_or_load(
+                if not trade.get("entry_price"):
+                    logger.warning("skip_reason=entry fill not recorded ticker=%s", trade["ticker"])
+                    continue
+                order = place_order(
                     self.broker,
-                    lambda: self.broker.close_opened_qty(
-                        trade["ticker"], qty, direction,
-                        client_order_id=composite_exit_id(trade["trade_id"]),
+                    lambda cid, trade=trade, qty=qty, direction=direction: self.broker.close_opened_qty(
+                        trade["ticker"], qty, direction, client_order_id=cid,
                     ),
                     composite_exit_id(trade["trade_id"]),
                 )
@@ -256,25 +259,37 @@ class LiveDayTradeTrigger:
                         continue
 
                 if side == "BUY":
-                    order = submit_or_load(
+                    order = place_order(
                         self.broker,
-                        lambda: self.broker.submit_market_buy(
-                            r.ticker, notional=self.trade_size, client_order_id=cid,
+                        lambda cid, ticker=r.ticker: self.broker.submit_market_buy(
+                            ticker, notional=self.trade_size, client_order_id=cid,
                         ),
                         cid,
                     )
                 else:
-                    order = submit_or_load(
+                    order = place_order(
                         self.broker,
-                        lambda s_qty=sized_qty: self.broker.submit_market_short(
-                            r.ticker, qty=s_qty, client_order_id=cid,
+                        lambda cid, ticker=r.ticker, s_qty=sized_qty: self.broker.submit_market_short(
+                            ticker, qty=s_qty, client_order_id=cid,
                         ),
                         cid,
                     )
 
                 entry_price = require_fill_price(order)
+                if entry_price is None and order_is_dead(order):
+                    logger.warning("skip_reason=entry order ended without a fill ticker=%s", r.ticker)
+                    continue
                 if entry_price is None:
-                    logger.warning("skip_reason=no fill price ticker=%s", r.ticker)
+                    # The order is working. Remember it so the close can see it,
+                    # and so the next poll records the fill instead of sending again.
+                    self.tracker.log_entry(
+                        ticker=r.ticker, signal_date=now, entry_date=now, entry_price=None,
+                        qty=float(order.get("qty") or 0), notional=order_notional, recommendation=side,
+                        composite_score=r.composite_score, signal_breakdown=_report_to_dict(r),
+                        hold_period="intraday", trade_id=order.get("id"), strategy="composite_day",
+                        client_order_id=order.get("client_order_id") or cid,
+                    )
+                    self._reserve_buying_power(account, order_notional, order)
                     continue
                 qty = order.get("qty")
                 if not qty:
@@ -296,9 +311,19 @@ class LiveDayTradeTrigger:
                     client_order_id=cid,
                 )
                 entered.append({"ticker": r.ticker, "trade_id": trade_id, "score": r.composite_score, "side": side})
+                self._reserve_buying_power(account, order_notional, order)
             except Exception as e:
                 logger.warning("Entry failed for %s (%s): %s", r.ticker, side, e)
         return entered
+
+    def _reserve_buying_power(self, account, notional, order) -> None:
+        """Later orders in this pass see the cash the earlier ones already took."""
+        if not account or not order or not order.get("newly_sent"):
+            return
+        try:
+            account["buying_power"] = float(account["buying_power"]) - float(notional)
+        except (KeyError, TypeError, ValueError):
+            return
 
     def _session_day(self, now: datetime) -> str:
         if now.tzinfo is None:
@@ -319,6 +344,25 @@ class LiveDayTradeTrigger:
             logger.warning("account check failed: %s", exc)
             return None
 
+    def _refresh_pending_entries(self) -> None:
+        """Write the fill onto rows that were stored while the order was still working."""
+        for trade in self.tracker.get_open_trades():
+            if trade.get("entry_price"):
+                continue
+            cid = trade.get("client_order_id")
+            if not cid:
+                continue
+            try:
+                order = self.broker.get_order_by_client_id(cid)
+            except Exception as exc:
+                logger.warning("fill refresh failed for %s: %s", trade.get("ticker"), exc)
+                continue
+            price = require_fill_price(order)
+            qty = float((order or {}).get("qty") or 0)
+            if not price or qty <= 0:
+                continue
+            self.tracker.update_fill(trade["trade_id"], price, qty, round(qty * price, 2))
+
     # ── One tick ──────────────────────────────────────────────────────────
 
     def run_once(self, force: bool = False) -> dict:
@@ -329,6 +373,7 @@ class LiveDayTradeTrigger:
             result["skipped"] = "outside market hours"
             return result
 
+        self._refresh_pending_entries()
         if not force and is_near_close(now):
             result["exited"] = self.exit_intraday_positions(now)
         else:

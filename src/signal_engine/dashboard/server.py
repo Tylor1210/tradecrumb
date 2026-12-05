@@ -892,7 +892,7 @@ def api_weekend_submit(body: WeekendSwingSubmit):
     """
     from signal_engine.paper_trading.broker import PaperTradingBroker
     from signal_engine.paper_trading.governance import build_governance
-    from signal_engine.paper_trading.orders import require_fill_price, submit_or_load, weekend_entry_id
+    from signal_engine.paper_trading.orders import place_order, require_fill_price, weekend_entry_id
 
     tracker = WeekendSwingTracker()
     ws_cfg = get_weekend_swing_config()
@@ -917,36 +917,40 @@ def api_weekend_submit(body: WeekendSwingSubmit):
 
         allowed, reason = governance.gate(signal["strategy"], trade_size, account)
         if not allowed:
-            tracker.skip_signal(signal_id, reason)
+            # Stay TRIGGERED so a later submit can try again.
             failed.append({"signal_id": signal_id, "reason": reason})
             continue
 
         try:
-            cid = weekend_entry_id(signal_id)
             if signal["direction"] == "long":
-                order = submit_or_load(
+                sized_qty = None
+                order = place_order(
                     broker,
-                    lambda cid=cid, ticker=signal["ticker"]: broker.submit_market_buy(
+                    lambda cid, ticker=signal["ticker"]: broker.submit_market_buy(
                         ticker, notional=trade_size, client_order_id=cid,
                     ),
-                    cid,
+                    weekend_entry_id(signal_id),
                 )
-                sized_qty = None
             else:
                 price = signal["trigger_price"]
                 sized_qty = int(trade_size // price) if price else 0
                 if sized_qty < 1:
                     failed.append({"signal_id": signal_id, "reason": f"${trade_size:.0f} too small for 1 share at ${price:.2f}"})
                     continue
-                order = submit_or_load(
+                order = place_order(
                     broker,
-                    lambda cid=cid, ticker=signal["ticker"], qty=sized_qty: broker.submit_market_short(
+                    lambda cid, ticker=signal["ticker"], qty=sized_qty: broker.submit_market_short(
                         ticker, qty=qty, client_order_id=cid,
                     ),
-                    cid,
+                    weekend_entry_id(signal_id),
                 )
 
             entry_price = require_fill_price(order)
+            if account is not None and order.get("newly_sent"):
+                try:
+                    account["buying_power"] = float(account["buying_power"]) - float(trade_size)
+                except (KeyError, TypeError, ValueError):
+                    pass
             if entry_price is None:
                 failed.append({"signal_id": signal_id, "reason": "no fill price yet"})
                 continue
@@ -978,19 +982,18 @@ def api_weekend_close(signal_id: str, body: WeekendSwingClose):
         raise HTTPException(status_code=404, detail="No active position with that signal_id")
 
     try:
-        from signal_engine.paper_trading.orders import require_fill_price, submit_or_load, weekend_exit_id
+        from signal_engine.paper_trading.orders import place_order, require_fill_price, weekend_exit_id
 
         broker = PaperTradingBroker()
         qty = float(signal.get("qty") or 0)
         if qty <= 0:
             raise HTTPException(status_code=409, detail="this lane has no recorded share quantity to close")
-        cid = weekend_exit_id(signal_id)
-        order = submit_or_load(
+        order = place_order(
             broker,
-            lambda: broker.close_opened_qty(
+            lambda cid: broker.close_opened_qty(
                 signal["ticker"], qty, signal.get("direction") or "long", client_order_id=cid,
             ),
-            cid,
+            weekend_exit_id(signal_id),
         )
         exit_price = require_fill_price(order)
         if exit_price is None:

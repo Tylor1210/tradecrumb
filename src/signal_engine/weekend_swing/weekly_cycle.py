@@ -22,6 +22,7 @@ exit is the broker's fill, not the stop level.
 """
 
 import logging
+import os
 from datetime import datetime
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -32,8 +33,10 @@ from signal_engine.market_regime.policy import RegimePolicy
 from signal_engine.market_regime.provider import RegimeProvider
 from signal_engine.market_regime.store import RegimeStore
 from signal_engine.paper_trading.orders import (
+    client_order_id,
+    order_is_dead,
+    place_order,
     require_fill_price,
-    submit_or_load,
     weekend_entry_id,
     weekend_exit_id,
 )
@@ -96,21 +99,11 @@ def in_scan_window(now: pd.Timestamp) -> bool:
     return et.weekday() == 0 and et.hour * 60 + et.minute < 16 * 60
 
 
-def weekend_flatten_due(now: pd.Timestamp) -> bool:
-    """Friday from 15:45 ET on, plus Saturday and Sunday so a late wake still flattens."""
-    et = now.tz_convert(ET)
-    minutes = et.hour * 60 + et.minute
-    if et.weekday() == 4 and minutes >= 15 * 60 + 45:
-        return True
-    return et.weekday() >= 5
-
-
 def in_manage_window(now: pd.Timestamp) -> bool:
-    """Weekday session for stops, or the Friday-flatten window including a late weekend run."""
+    """Weekday regular session only. A close sent while the market is shut does not fill."""
     et = now.tz_convert(ET)
     minutes = et.hour * 60 + et.minute
-    in_session = et.weekday() <= 4 and 9 * 60 + 30 <= minutes < 16 * 60
-    return in_session or weekend_flatten_due(now)
+    return et.weekday() <= 4 and 9 * 60 + 30 <= minutes < 16 * 60
 
 
 def in_review_window(now: pd.Timestamp) -> bool:
@@ -285,9 +278,16 @@ class WeeklyCycle:
             if s["strategy"] not in self.cfg["auto_submit_strategies"]:
                 self.tracker.skip_signal(s["signal_id"], "strategy not enabled for auto-submit")
                 continue
+            if self._record_existing_fill(s):
+                taken += 1
+                n += 1
+                continue
             # WHY: even on Monday, a machine that slept (or a retried failed order) can surface a signal hours late.
             age, limit = _signal_age_minutes(s["triggered_at"], now), self.cfg["max_signal_age_minutes"]
             if age > limit:
+                if self._entry_order_pending(s):
+                    self.log(f"skip: {s['ticker']} entry order is still working; not marking it stale")
+                    continue
                 self.tracker.skip_signal(s["signal_id"], f"stale: signal bar is {age:.0f} min old (limit {limit})")
                 self.log(f"skip: {s['ticker']} {s['direction']} — stale ({age:.0f} min old)")
                 continue
@@ -304,49 +304,107 @@ class WeeklyCycle:
             if self.governance is not None and not self.dry_run:
                 allowed, reason = self.governance.gate(s["strategy"], notional, self._account_snapshot(), now)
                 if not allowed:
-                    self.tracker.skip_signal(s["signal_id"], reason)
+                    # Leave it TRIGGERED. A missing account or a tight pace can clear on the next poll.
                     self.log(f"skip: {s['ticker']} {s['direction']} — {reason}")
                     continue
-            if self._submit(s, notional, decision.size_mult):
+            submitted = self._submit(s, notional, decision.size_mult)
+            if submitted:
                 taken += 1
                 n += 1
+                if isinstance(submitted, dict) and submitted.get("newly_sent") and self._account is not None:
+                    try:
+                        self._account["buying_power"] = float(self._account["buying_power"]) - float(notional)
+                    except (KeyError, TypeError, ValueError):
+                        pass
         return n
 
-    def _submit(self, s: dict, notional: float, size_mult: float) -> bool:
+    def _entry_ids(self, signal_id: str):
+        base = weekend_entry_id(signal_id)
+        yield base
+        for n in range(2, 9):
+            yield client_order_id(base, str(n))
+
+    def _broker_for_reconcile(self):
+        """Broker when one is already open, or when paper keys are set. Tests leave both empty."""
+        if self.dry_run:
+            return None
+        if self._broker is not None:
+            return self._broker
+        if not os.getenv("ALPACA_PAPER_API_KEY"):
+            return None
+        try:
+            return self.broker
+        except Exception:
+            return None
+
+    def _find_entry_order(self, signal: dict):
+        broker = self._broker_for_reconcile()
+        if broker is None:
+            return None
+        for cid in self._entry_ids(signal["signal_id"]):
+            try:
+                order = broker.get_order_by_client_id(cid)
+            except Exception as exc:
+                logger.warning("entry lookup failed for %s: %s", signal.get("ticker"), exc)
+                return None
+            if not order:
+                return None
+            if require_fill_price(order) or not order_is_dead(order):
+                return order
+        return None
+
+    def _record_existing_fill(self, signal: dict) -> bool:
+        order = self._find_entry_order(signal)
+        price = require_fill_price(order)
+        if not price:
+            return False
+        qty = float(order.get("qty") or 0)
+        if qty <= 0:
+            return False
+        self.tracker.submit_signal(
+            signal["signal_id"], qty=qty, notional=round(qty * price, 2),
+            broker_trade_id=order.get("id", ""), entry_price=price,
+        )
+        self.log(f"recorded fill: {signal['ticker']} @ {price:.2f}")
+        return True
+
+    def _entry_order_pending(self, signal: dict) -> bool:
+        order = self._find_entry_order(signal)
+        return bool(order) and not order_is_dead(order) and not require_fill_price(order)
+
+    def _submit(self, s: dict, notional: float, size_mult: float):
         price = s["trigger_price"]
         if self.dry_run:
             self.log(f"[dry-run] would submit {s['direction']} {s['ticker']} ${notional:.0f}")
             return False
-        cid = weekend_entry_id(s["signal_id"])
+        sized_qty = None
         try:
-            if s["direction"] == "long":
-                order = submit_or_load(
-                    self.broker,
-                    lambda: self.broker.submit_market_buy(s["ticker"], notional=notional, client_order_id=cid),
-                    cid,
-                )
-                sized_qty = None
-            else:
+            if s["direction"] != "long":
                 sized_qty = int(notional // price) if price else 0
                 if sized_qty < 1:
                     self.tracker.skip_signal(s["signal_id"], f"${notional:.0f} too small for 1 share at ${price:.2f}")
                     return False
-                order = submit_or_load(
-                    self.broker,
-                    lambda: self.broker.submit_market_short(s["ticker"], qty=sized_qty, client_order_id=cid),
-                    cid,
-                )
+
+            def send(cid, sized_qty=sized_qty):
+                if s["direction"] == "long":
+                    return self.broker.submit_market_buy(s["ticker"], notional=notional, client_order_id=cid)
+                return self.broker.submit_market_short(s["ticker"], qty=sized_qty, client_order_id=cid)
+
+            order = place_order(self.broker, send, weekend_entry_id(s["signal_id"]))
             entry = require_fill_price(order)
             if entry is None:
-                self.log(f"submit {s['ticker']}: no fill price yet; not recording a zero entry")
-                return False
+                if order_is_dead(order):
+                    self.log(f"submit {s['ticker']}: entry order ended without a fill")
+                    return False
+                self.log(f"submit {s['ticker']}: order working, waiting for a fill price")
+                return order
             qty = order.get("qty") or sized_qty or (notional / entry)
             self.tracker.submit_signal(
                 s["signal_id"], qty=float(qty or 0), notional=round(float(qty or 0) * entry, 2),
                 broker_trade_id=order.get("id", ""), entry_price=entry, size_mult=size_mult,
             )
             self.log(f"submitted: {s['direction']} {s['ticker']} ${notional:.0f} (size x{size_mult})")
-            return True
+            return order
         except Exception as exc:
             logger.error("submit failed for %s: %s", s["ticker"], exc)
             self.log(f"submit FAILED {s['ticker']}: {exc}")
@@ -360,18 +418,17 @@ class WeeklyCycle:
         flatten = self._flatten_due(now)
         closed = 0
         for s in self.tracker.get_signals(status="SUBMITTED"):
-            reason = "friday_close" if flatten else None
+            reason = "friday_close" if flatten or self._held_from_prior_week(s, now) else None
             if reason is None:
                 reason, _px = self._stop_breached(s, now)
             if reason is None:
                 continue
             closed += self._close(s, reason, None)
 
-        if flatten:
-            week = previous_week_start(now) if now.tz_convert(ET).weekday() >= 5 else current_week_start(now)
-            for s in self.tracker.get_week_signals(week.date().isoformat()):
-                if s["status"] == "TRIGGERED":
-                    self.tracker.expire_signal(s["signal_id"])
+        this_week = current_week_start(now).date().isoformat()
+        for s in self.tracker.get_signals(status="TRIGGERED"):
+            if s.get("week_start", "") < this_week or (flatten and s.get("week_start") == this_week):
+                self.tracker.expire_signal(s["signal_id"])
         if closed:
             self.log(f"manage: closed {closed} position(s)")
         return {"closed": closed}
@@ -396,14 +453,13 @@ class WeeklyCycle:
         if qty <= 0:
             self.log(f"close {s['ticker']}: no lane qty recorded; not flattening the symbol")
             return 0
-        cid = weekend_exit_id(s["signal_id"])
         try:
-            order = submit_or_load(
+            order = place_order(
                 self.broker,
-                lambda: self.broker.close_opened_qty(
+                lambda cid: self.broker.close_opened_qty(
                     s["ticker"], qty, s.get("direction") or "long", client_order_id=cid,
                 ),
-                cid,
+                weekend_exit_id(s["signal_id"]),
             )
             exit_price = require_fill_price(order)
             if exit_price is None:
@@ -443,12 +499,17 @@ class WeeklyCycle:
         return {"path": str(path), "scorecard": str(scorecard_path) if scorecard_path else None}
 
     def _flatten_due(self, now: pd.Timestamp) -> bool:
-        """Friday at or after friday_close_time_et, or a Saturday/Sunday catch-up."""
+        """Friday at or after friday_close_time_et, and only while the session can fill."""
+        if not in_manage_window(now):
+            return False
         et = now.tz_convert(ET)
-        if et.weekday() >= 5:
-            return True
         hh, mm = (int(x) for x in self.cfg["friday_close_time_et"].split(":"))
         return et.weekday() == 4 and et.hour * 60 + et.minute >= hh * 60 + mm
+
+    def _held_from_prior_week(self, signal: dict, now: pd.Timestamp) -> bool:
+        """A position whose week already ended. Closed on the next session, not over the weekend."""
+        week = signal.get("week_start") or ""
+        return bool(week) and week < current_week_start(now).date().isoformat()
 
     def run(self, phase: str, now: Optional[pd.Timestamp] = None) -> dict:
         now = now or pd.Timestamp.now(tz="UTC")

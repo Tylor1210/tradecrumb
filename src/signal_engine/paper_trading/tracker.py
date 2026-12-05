@@ -172,8 +172,24 @@ class TradeTracker:
             )
             conn.commit()
 
-        logger.info("Trade entry logged: %s %s @ $%.2f", ticker, trade_id[:8], entry_price)
+        if entry_price:
+            logger.info("Trade entry logged: %s %s @ $%.2f", ticker, trade_id[:8], entry_price)
+        else:
+            logger.info("Trade entry logged: %s %s awaiting fill", ticker, trade_id[:8])
         return trade_id
+
+    def update_fill(self, trade_id: str, entry_price: float, qty: float, notional: float) -> None:
+        """Fill in a price that was not known when the order was accepted."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                UPDATE trades
+                SET entry_price = ?, qty = ?, notional = ?
+                WHERE trade_id = ? AND status = 'OPEN'
+                """,
+                (entry_price, qty, notional, trade_id),
+            )
+            conn.commit()
 
     # ── Exit ───────────────────────────────────────────────────────────────
 

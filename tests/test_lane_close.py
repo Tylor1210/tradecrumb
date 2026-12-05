@@ -84,6 +84,23 @@ def test_short_close_buys_only_that_qty():
     assert request.qty == 3
 
 
+def test_fill_poll_keeps_going_after_a_lookup_error():
+    broker = _broker()
+    real = broker._client.get_order_by_id
+    calls = {"n": 0}
+
+    def flaky(order_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("temporary")
+        return real(order_id)
+
+    broker._client.get_order_by_id = flaky
+    order = broker.submit_market_buy("AAPL", notional=100)
+    assert order["filled_avg_price"] == 101.25
+    assert calls["n"] >= 2
+
+
 def test_refuses_to_close_without_a_lane_qty():
     broker = _broker()
     try:
