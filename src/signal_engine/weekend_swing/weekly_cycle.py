@@ -31,6 +31,12 @@ import pandas as pd
 from signal_engine.market_regime.policy import RegimePolicy
 from signal_engine.market_regime.provider import RegimeProvider
 from signal_engine.market_regime.store import RegimeStore
+from signal_engine.paper_trading.orders import (
+    require_fill_price,
+    submit_or_load,
+    weekend_entry_id,
+    weekend_exit_id,
+)
 from signal_engine.weekend_swing.monitor import check_candidate_trigger
 
 logger = logging.getLogger(__name__)
@@ -82,6 +88,39 @@ def in_monday_session(now: pd.Timestamp) -> bool:
     return et.weekday() == 0 and 9 * 60 + 30 <= et.hour * 60 + et.minute < 16 * 60
 
 
+def in_scan_window(now: pd.Timestamp) -> bool:
+    """Saturday, Sunday, or Monday before the close (catch-up if the Mac was asleep)."""
+    et = now.tz_convert(ET)
+    if et.weekday() >= 5:
+        return True
+    return et.weekday() == 0 and et.hour * 60 + et.minute < 16 * 60
+
+
+def weekend_flatten_due(now: pd.Timestamp) -> bool:
+    """Friday from 15:45 ET on, plus Saturday and Sunday so a late wake still flattens."""
+    et = now.tz_convert(ET)
+    minutes = et.hour * 60 + et.minute
+    if et.weekday() == 4 and minutes >= 15 * 60 + 45:
+        return True
+    return et.weekday() >= 5
+
+
+def in_manage_window(now: pd.Timestamp) -> bool:
+    """Weekday session for stops, or the Friday-flatten window including a late weekend run."""
+    et = now.tz_convert(ET)
+    minutes = et.hour * 60 + et.minute
+    in_session = et.weekday() <= 4 and 9 * 60 + 30 <= minutes < 16 * 60
+    return in_session or weekend_flatten_due(now)
+
+
+def in_review_window(now: pd.Timestamp) -> bool:
+    """Friday after the close, Saturday, or Sunday."""
+    et = now.tz_convert(ET)
+    if et.weekday() == 4 and et.hour * 60 + et.minute >= 16 * 60:
+        return True
+    return et.weekday() >= 5
+
+
 def _signal_age_minutes(triggered_at: str, now: pd.Timestamp) -> float:
     fired = pd.Timestamp(triggered_at)
     fired = fired.tz_localize("UTC") if fired.tzinfo is None else fired  # bar timestamps are UTC
@@ -105,17 +144,31 @@ def auto_phases(now: pd.Timestamp) -> list:
     return phases
 
 
+_AUTO = object()
+
+
 class WeeklyCycle:
-    def __init__(self, ws_cfg, rg_cfg, alpaca, finnhub, bar_store, tracker, dry_run=False, log=print) -> None:
+    def __init__(
+        self, ws_cfg, rg_cfg, alpaca, finnhub, bar_store, tracker,
+        dry_run=False, log=print, budget_cfg=None, governance=_AUTO,
+    ) -> None:
         self.ws_cfg, self.rg_cfg = ws_cfg, rg_cfg
         self.alpaca, self.finnhub, self.bar_store = alpaca, finnhub, bar_store
         self.tracker = tracker
         self.dry_run = dry_run
         self.log = log
         self.cfg = {**DEFAULT_CYCLE_CFG, **ws_cfg.get("weekly_cycle", {})}
+        self.budget_cfg = budget_cfg or {}
         self.policy = RegimePolicy(rg_cfg)
         self.regime_store = RegimeStore()
         self._broker = None
+        self._account = None
+        self._account_checked = False
+        if governance is _AUTO:
+            from signal_engine.paper_trading.governance import build_governance
+            self.governance = build_governance(self.budget_cfg)
+        else:
+            self.governance = governance
 
     @property
     def broker(self):
@@ -138,8 +191,23 @@ class WeeklyCycle:
 
     # ── phases ──────────────────────────────────────────────────────────────
 
+    def _account_snapshot(self):
+        if self._account_checked:
+            return self._account
+        self._account_checked = True
+        try:
+            self._account = self.broker.get_account()
+        except Exception as exc:
+            self.log(f"account check failed: {exc}")
+            self._account = None
+        return self._account
+
     def scan(self, now: pd.Timestamp) -> dict:
         from signal_engine.weekend_swing.scan import build_weekend_watchlist
+
+        if not in_scan_window(now):
+            self.log("scan: outside the weekend / Monday catch-up window — skipping")
+            return {"candidates": 0, "skipped": "outside scan window"}
 
         week_start = current_week_start(now)
         regime = self.regime_snapshot(now + pd.Timedelta(days=1))
@@ -166,8 +234,14 @@ class WeeklyCycle:
 
         candidates = self.tracker.get_scan_results(ws_str)
         if not candidates:
-            self.log("trigger: no saved scan for this week — run `weekly-cycle --phase scan` first")
-            return {"new": 0}
+            # A Mac that slept through Saturday still gets this week's list,
+            # but only while Monday's session is open (the caller already checked).
+            self.log("trigger: no saved scan for this week — running the missed scan now")
+            self.scan(now)
+            candidates = self.tracker.get_scan_results(ws_str)
+            if not candidates:
+                self.log("trigger: scan produced no candidates")
+                return {"new": 0}
 
         from signal_engine.weekend_swing.earnings import get_earnings_exclusions
         earnings = get_earnings_exclusions(self.finnhub, week_start, week_start + pd.Timedelta(days=4))
@@ -226,7 +300,14 @@ class WeeklyCycle:
                 self.tracker.skip_signal(s["signal_id"], f"regime policy: {decision.reason}")
                 self.log(f"skip: {s['ticker']} {s['direction']} — {decision.reason}")
                 continue
-            if self._submit(s, trade_size * decision.size_mult, decision.size_mult):
+            notional = trade_size * decision.size_mult
+            if self.governance is not None and not self.dry_run:
+                allowed, reason = self.governance.gate(s["strategy"], notional, self._account_snapshot(), now)
+                if not allowed:
+                    self.tracker.skip_signal(s["signal_id"], reason)
+                    self.log(f"skip: {s['ticker']} {s['direction']} — {reason}")
+                    continue
+            if self._submit(s, notional, decision.size_mult):
                 taken += 1
                 n += 1
         return n
@@ -236,22 +317,33 @@ class WeeklyCycle:
         if self.dry_run:
             self.log(f"[dry-run] would submit {s['direction']} {s['ticker']} ${notional:.0f}")
             return False
+        cid = weekend_entry_id(s["signal_id"])
         try:
             if s["direction"] == "long":
-                order = self.broker.submit_market_buy(s["ticker"], notional=notional)
-                entry = order.get("filled_avg_price") or price
-                qty = order.get("qty") or (notional / entry if entry else 0)
+                order = submit_or_load(
+                    self.broker,
+                    lambda: self.broker.submit_market_buy(s["ticker"], notional=notional, client_order_id=cid),
+                    cid,
+                )
+                sized_qty = None
             else:
-                qty = int(notional // price) if price else 0
-                if qty < 1:
+                sized_qty = int(notional // price) if price else 0
+                if sized_qty < 1:
                     self.tracker.skip_signal(s["signal_id"], f"${notional:.0f} too small for 1 share at ${price:.2f}")
                     return False
-                order = self.broker.submit_market_short(s["ticker"], qty=qty)
-                entry = order.get("filled_avg_price") or price
-                qty = order.get("qty") or qty
+                order = submit_or_load(
+                    self.broker,
+                    lambda: self.broker.submit_market_short(s["ticker"], qty=sized_qty, client_order_id=cid),
+                    cid,
+                )
+            entry = require_fill_price(order)
+            if entry is None:
+                self.log(f"submit {s['ticker']}: no fill price yet; not recording a zero entry")
+                return False
+            qty = order.get("qty") or sized_qty or (notional / entry)
             self.tracker.submit_signal(
-                s["signal_id"], qty=float(qty or 0), notional=round(float(qty or 0) * float(entry or 0), 2),
-                broker_trade_id=order.get("id", ""), entry_price=float(entry or 0), size_mult=size_mult,
+                s["signal_id"], qty=float(qty or 0), notional=round(float(qty or 0) * entry, 2),
+                broker_trade_id=order.get("id", ""), entry_price=entry, size_mult=size_mult,
             )
             self.log(f"submitted: {s['direction']} {s['ticker']} ${notional:.0f} (size x{size_mult})")
             return True
@@ -262,23 +354,22 @@ class WeeklyCycle:
 
     def manage(self, now: pd.Timestamp) -> dict:
         """Close positions whose stop was breached; close all at Friday 15:45 ET; expire stale signals."""
-        et = now.tz_convert(ET)
-        hh, mm = (int(x) for x in self.cfg["friday_close_time_et"].split(":"))
-        friday_close = et.weekday() == 4 and et.hour * 60 + et.minute >= hh * 60 + mm
+        if not in_manage_window(now):
+            self.log("manage: outside market hours — skipping")
+            return {"closed": 0, "skipped": "outside market hours"}
+        flatten = self._flatten_due(now)
         closed = 0
         for s in self.tracker.get_signals(status="SUBMITTED"):
-            reason, px = None, None
-            if friday_close:
-                reason = "friday_close"
-            else:
-                reason, px = self._stop_breached(s, now)
+            reason = "friday_close" if flatten else None
+            if reason is None:
+                reason, _px = self._stop_breached(s, now)
             if reason is None:
                 continue
-            closed += self._close(s, reason, px)
+            closed += self._close(s, reason, None)
 
-        ws_str = current_week_start(now).date().isoformat()
-        if et.weekday() == 4 and et.hour >= 16:
-            for s in self.tracker.get_week_signals(ws_str):
+        if flatten:
+            week = previous_week_start(now) if now.tz_convert(ET).weekday() >= 5 else current_week_start(now)
+            for s in self.tracker.get_week_signals(week.date().isoformat()):
                 if s["status"] == "TRIGGERED":
                     self.tracker.expire_signal(s["signal_id"])
         if closed:
@@ -301,14 +392,27 @@ class WeeklyCycle:
         if self.dry_run:
             self.log(f"[dry-run] would close {s['ticker']} ({reason})")
             return 0
+        qty = float(s.get("qty") or 0)
+        if qty <= 0:
+            self.log(f"close {s['ticker']}: no lane qty recorded; not flattening the symbol")
+            return 0
+        cid = weekend_exit_id(s["signal_id"])
         try:
-            order = self.broker.close_position(s["ticker"])
-            exit_price = order.get("filled_avg_price")
-            if not exit_price:
-                latest = self.alpaca.get_latest_bar(s["ticker"])
-                exit_price = latest["close"] if latest else s["entry_price"]
-            out = self.tracker.close_signal(s["signal_id"], exit_price=float(exit_price), exit_reason=reason)
+            order = submit_or_load(
+                self.broker,
+                lambda: self.broker.close_opened_qty(
+                    s["ticker"], qty, s.get("direction") or "long", client_order_id=cid,
+                ),
+                cid,
+            )
+            exit_price = require_fill_price(order)
+            if exit_price is None:
+                self.log(f"close {s['ticker']}: no fill price yet; will retry")
+                return 0
+            out = self.tracker.close_signal(s["signal_id"], exit_price=exit_price, exit_reason=reason)
             self.log(f"closed: {s['ticker']} {reason} {out:+.2f}%")
+            if self.governance is not None and s.get("strategy"):
+                self.governance.evaluate_pause(s["strategy"])
             return 1
         except Exception as exc:
             # Typically "position not found": entry hasn't filled yet. Retry next poll.
@@ -318,13 +422,33 @@ class WeeklyCycle:
     def review(self, now: pd.Timestamp) -> dict:
         from signal_engine.weekend_swing.review import build_review, save_review
 
+        if not in_review_window(now):
+            self.log("review: outside the Friday-after-close / weekend window — skipping")
+            return {"skipped": "outside review window"}
+
+        scorecard_path = None
+        if self.governance is not None:
+            try:
+                scorecard_path = self.governance.write_scorecard(now=now)
+                self.log(f"scorecard: written to {scorecard_path}")
+            except Exception as exc:
+                self.log(f"scorecard failed: {exc}")
+
         week_start = previous_week_start(now)
         review = build_review(self.tracker, self.bar_store, self.regime_store, week_start, self.rg_cfg, self.ws_cfg)
         path = save_review(review)
         self.log(f"review: written to {path}")
         for f in review["findings"]:
             self.log(f"  - {f}")
-        return {"path": str(path)}
+        return {"path": str(path), "scorecard": str(scorecard_path) if scorecard_path else None}
+
+    def _flatten_due(self, now: pd.Timestamp) -> bool:
+        """Friday at or after friday_close_time_et, or a Saturday/Sunday catch-up."""
+        et = now.tz_convert(ET)
+        if et.weekday() >= 5:
+            return True
+        hh, mm = (int(x) for x in self.cfg["friday_close_time_et"].split(":"))
+        return et.weekday() == 4 and et.hour * 60 + et.minute >= hh * 60 + mm
 
     def run(self, phase: str, now: Optional[pd.Timestamp] = None) -> dict:
         now = now or pd.Timestamp.now(tz="UTC")

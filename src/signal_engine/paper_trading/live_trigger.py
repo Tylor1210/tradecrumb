@@ -18,6 +18,13 @@ from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+from signal_engine.paper_trading.orders import (
+    composite_entry_id,
+    composite_exit_id,
+    require_fill_price,
+    submit_or_load,
+)
+
 logger = logging.getLogger(__name__)
 
 MARKET_TZ = ZoneInfo("America/New_York")
@@ -63,6 +70,9 @@ class LiveDayTradeTrigger:
         self.max_positions = int(pt_config.get("max_positions", 10))
         self.tracker = TradeTracker()
         self.broker = PaperTradingBroker()
+        from signal_engine.paper_trading.governance import build_governance
+
+        self.governance = build_governance(pt_config.get("budget"))
 
     # ── Signal computation ───────────────────────────────────────────────
 
@@ -151,17 +161,31 @@ class LiveDayTradeTrigger:
         for trade in self.tracker.get_open_trades():
             if trade.get("hold_period") != "intraday":
                 continue
+            qty = float(trade.get("qty") or 0)
+            if qty <= 0:
+                logger.warning("skip_reason=no lane qty to close ticker=%s", trade["ticker"])
+                continue
+            direction = "short" if trade.get("recommendation") == "SHORT" else "long"
             try:
-                order = self.broker.close_position(trade["ticker"])
-                exit_price = order.get("filled_avg_price")
+                order = submit_or_load(
+                    self.broker,
+                    lambda: self.broker.close_opened_qty(
+                        trade["ticker"], qty, direction,
+                        client_order_id=composite_exit_id(trade["trade_id"]),
+                    ),
+                    composite_exit_id(trade["trade_id"]),
+                )
+                exit_price = require_fill_price(order)
                 if exit_price is None:
-                    # Market order fills async — fall back to entry price as a placeholder;
-                    # the reporter reconciles the real fill from Alpaca's order history.
-                    exit_price = trade["entry_price"]
+                    logger.warning("skip_reason=no fill price on exit ticker=%s", trade["ticker"])
+                    continue
                 outcome = self.tracker.log_exit(
-                    trade["trade_id"], now, float(exit_price), notes="auto-exit: intraday close"
+                    trade["trade_id"], now, exit_price, notes="auto-exit: intraday close"
                 )
                 closed.append({"ticker": trade["ticker"], "trade_id": trade["trade_id"], "outcome_pct": outcome})
+                gov = getattr(self, "governance", None)
+                if gov is not None:
+                    gov.evaluate_pause("composite_day", now)
             except Exception as e:
                 logger.warning("Exit failed for %s: %s", trade["ticker"], e)
         return closed
@@ -198,47 +222,102 @@ class LiveDayTradeTrigger:
                 si += 1
 
         entered = []
+        gov = getattr(self, "governance", None)
+        account = self._account_snapshot() if gov is not None else None
+        session_day = self._session_day(now)
         for side, r in candidates:
             try:
-                if side == "BUY":
-                    order = self.broker.submit_market_buy(r.ticker, notional=self.trade_size)
-                    entry_price = order.get("filled_avg_price")
-                    qty = order.get("qty") or (self.trade_size / entry_price if entry_price else 0)
-                else:
-                    price = last_prices.get(r.ticker)
+                price = last_prices.get(r.ticker)
+                if side == "SHORT":
                     if not price or price <= 0:
                         logger.warning("No reference price for %s, skipping short entry", r.ticker)
                         continue
-                    qty = int(self.trade_size // price)  # shorts require whole-share qty, no notional orders
-                    if qty < 1:
+                    sized_qty = int(self.trade_size // price)  # shorts require whole-share qty
+                    if sized_qty < 1:
                         logger.info(
                             "Trade size $%.0f too small for 1 share of %s at $%.2f — skipping short",
                             self.trade_size, r.ticker, price,
                         )
                         continue
-                    order = self.broker.submit_market_short(r.ticker, qty=qty)
-                    entry_price = order.get("filled_avg_price") or price
-                    qty = order.get("qty") or qty
+                    order_notional = sized_qty * price
+                else:
+                    sized_qty = None
+                    order_notional = self.trade_size
 
-                entry_price = float(entry_price) if entry_price else 0.0
-                qty = float(qty or 0)
+                cid = composite_entry_id(session_day, r.ticker, side)
+                existing = self._existing_order(cid)
+                if existing:
+                    logger.info("skip_reason=duplicate client_order_id ticker=%s", r.ticker)
+                    continue
+                if gov is not None:
+                    allowed, reason = gov.gate("composite_day", order_notional, account, now)
+                    if not allowed:
+                        logger.info("skip_reason=%s ticker=%s", reason, r.ticker)
+                        continue
+
+                if side == "BUY":
+                    order = submit_or_load(
+                        self.broker,
+                        lambda: self.broker.submit_market_buy(
+                            r.ticker, notional=self.trade_size, client_order_id=cid,
+                        ),
+                        cid,
+                    )
+                else:
+                    order = submit_or_load(
+                        self.broker,
+                        lambda s_qty=sized_qty: self.broker.submit_market_short(
+                            r.ticker, qty=s_qty, client_order_id=cid,
+                        ),
+                        cid,
+                    )
+
+                entry_price = require_fill_price(order)
+                if entry_price is None:
+                    logger.warning("skip_reason=no fill price ticker=%s", r.ticker)
+                    continue
+                qty = order.get("qty")
+                if not qty:
+                    qty = sized_qty if sized_qty else (self.trade_size / entry_price)
+                qty = float(qty)
                 trade_id = self.tracker.log_entry(
                     ticker=r.ticker,
                     signal_date=now,
                     entry_date=now,
                     entry_price=entry_price,
                     qty=qty,
-                    notional=round(qty * entry_price, 2) if entry_price else self.trade_size,
+                    notional=round(qty * entry_price, 2),
                     recommendation=side,
                     composite_score=r.composite_score,
                     signal_breakdown=_report_to_dict(r),
                     hold_period="intraday",
                     trade_id=order.get("id"),
+                    strategy="composite_day",
+                    client_order_id=cid,
                 )
                 entered.append({"ticker": r.ticker, "trade_id": trade_id, "score": r.composite_score, "side": side})
             except Exception as e:
                 logger.warning("Entry failed for %s (%s): %s", r.ticker, side, e)
         return entered
+
+    def _session_day(self, now: datetime) -> str:
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=MARKET_TZ)
+        return now.astimezone(MARKET_TZ).strftime("%Y%m%d")
+
+    def _existing_order(self, client_order_id: str):
+        finder = getattr(self.tracker, "get_by_client_order_id", None)
+        if finder is None:
+            return None
+        found = finder(client_order_id)
+        return found if isinstance(found, dict) else None
+
+    def _account_snapshot(self) -> Optional[dict]:
+        try:
+            return self.broker.get_account()
+        except Exception as exc:
+            logger.warning("account check failed: %s", exc)
+            return None
 
     # ── One tick ──────────────────────────────────────────────────────────
 

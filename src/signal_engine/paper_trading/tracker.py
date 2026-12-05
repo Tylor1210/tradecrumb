@@ -23,6 +23,9 @@ Schema:
     hold_period         TEXT ('intraday' | 'swing' | 'monthly')
     signal_breakdown_json TEXT (full SignalReport breakdown as JSON)
     notes               TEXT
+    strategy            TEXT (default 'composite_day')
+    pnl_dollars         REAL (dollar P&L, set on close)
+    client_order_id     TEXT
     created_at          TEXT
 """
 
@@ -33,6 +36,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+from signal_engine.paper_trading.pnl import dollar_pnl
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +62,20 @@ CREATE TABLE IF NOT EXISTS trades (
     hold_period           TEXT,
     signal_breakdown_json TEXT,
     notes                 TEXT,
+    strategy              TEXT DEFAULT 'composite_day',
+    pnl_dollars           REAL,
+    client_order_id       TEXT,
     created_at            TEXT DEFAULT CURRENT_TIMESTAMP
 )
 """
+
+# Columns added after the first release. ALTER keeps an existing
+# data/paper_trades.db usable; strategy defaults to the day-trade lane.
+_MIGRATIONS = (
+    ("strategy", "TEXT DEFAULT 'composite_day'"),
+    ("pnl_dollars", "REAL"),
+    ("client_order_id", "TEXT"),
+)
 
 
 class TradeTracker:
@@ -77,8 +93,31 @@ class TradeTracker:
     def _init_db(self) -> None:
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(_CREATE_TABLE_SQL)
+            have = {row[1] for row in conn.execute("PRAGMA table_info(trades)")}
+            for col, typ in _MIGRATIONS:
+                if col not in have:
+                    conn.execute(f"ALTER TABLE trades ADD COLUMN {col} {typ}")
+            conn.execute(
+                "UPDATE trades SET strategy = 'composite_day' WHERE strategy IS NULL OR strategy = ''"
+            )
+            self._backfill_pnl(conn)
             conn.commit()
         logger.debug("Trade tracker DB ready: %s", self.db_path)
+
+    @staticmethod
+    def _backfill_pnl(conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            """
+            SELECT trade_id, notional, outcome_pct, qty, entry_price, recommendation
+            FROM trades
+            WHERE outcome_pct IS NOT NULL AND pnl_dollars IS NULL
+            """
+        ).fetchall()
+        for trade_id, notional, outcome_pct, qty, entry_price, recommendation in rows:
+            pnl = dollar_pnl(
+                notional, outcome_pct, qty, entry_price, is_short=(recommendation == "SHORT"),
+            )
+            conn.execute("UPDATE trades SET pnl_dollars = ? WHERE trade_id = ?", (pnl, trade_id))
 
     # ── Entry ──────────────────────────────────────────────────────────────
 
@@ -95,6 +134,8 @@ class TradeTracker:
         signal_breakdown: dict,
         hold_period: str = "swing",
         trade_id: Optional[str] = None,
+        strategy: str = "composite_day",
+        client_order_id: Optional[str] = None,
     ) -> str:
         """
         Record a new paper trade entry.
@@ -110,8 +151,8 @@ class TradeTracker:
                 INSERT OR REPLACE INTO trades (
                     trade_id, ticker, signal_date, entry_date, entry_price,
                     qty, notional, recommendation, composite_score, hold_period,
-                    signal_breakdown_json, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+                    signal_breakdown_json, status, strategy, client_order_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
                 """,
                 (
                     trade_id,
@@ -125,6 +166,8 @@ class TradeTracker:
                     composite_score,
                     hold_period,
                     json.dumps(signal_breakdown),
+                    strategy or "composite_day",
+                    client_order_id,
                 ),
             )
             conn.commit()
@@ -150,21 +193,25 @@ class TradeTracker:
         """
         with sqlite3.connect(self.db_path) as conn:
             row = conn.execute(
-                "SELECT entry_price, recommendation FROM trades WHERE trade_id = ?", (trade_id,)
+                "SELECT entry_price, recommendation, qty, notional FROM trades WHERE trade_id = ?",
+                (trade_id,),
             ).fetchone()
 
             if row is None:
                 logger.warning("Trade ID not found for exit: %s", trade_id)
                 return None
 
-            entry_price, recommendation = float(row[0]), row[1]
+            entry_price, recommendation, qty, notional = float(row[0]), row[1], row[2], row[3]
             raw_pct = ((exit_price - entry_price) / entry_price) * 100 if entry_price > 0 else 0.0
             outcome_pct = -raw_pct if recommendation == "SHORT" else raw_pct
+            pnl = dollar_pnl(
+                notional, outcome_pct, qty, entry_price, is_short=(recommendation == "SHORT"),
+            )
 
             conn.execute(
                 """
                 UPDATE trades
-                SET exit_date = ?, exit_price = ?, outcome_pct = ?,
+                SET exit_date = ?, exit_price = ?, outcome_pct = ?, pnl_dollars = ?,
                     status = 'CLOSED', notes = ?
                 WHERE trade_id = ?
                 """,
@@ -172,6 +219,7 @@ class TradeTracker:
                     exit_date.isoformat(),
                     exit_price,
                     round(outcome_pct, 4),
+                    pnl,
                     notes,
                     trade_id,
                 ),
@@ -208,6 +256,16 @@ class TradeTracker:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 "SELECT * FROM trades WHERE trade_id = ?", (trade_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_by_client_order_id(self, client_order_id: str) -> Optional[dict]:
+        if not client_order_id:
+            return None
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM trades WHERE client_order_id = ?", (client_order_id,)
             ).fetchone()
         return dict(row) if row else None
 

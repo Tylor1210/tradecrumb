@@ -9,9 +9,13 @@ the live paper account).
 
 from datetime import datetime
 from unittest.mock import MagicMock
+from zoneinfo import ZoneInfo
 
 from signal_engine.paper_trading.live_trigger import LiveDayTradeTrigger
+from signal_engine.paper_trading.orders import composite_entry_id
 from signal_engine.signals.composite import SignalReport
+
+WHEN = datetime(2026, 12, 7, 10, 30, tzinfo=ZoneInfo("America/New_York"))
 
 
 def _report(ticker: str, score: float) -> SignalReport:
@@ -47,11 +51,13 @@ class TestEnterNewTradesBuy:
         monkeypatch.setattr(trigger, "_compute_signals", lambda now: ([_report("AAPL", 0.7)], {"AAPL": 185.0}))
         trigger.broker.submit_market_buy.return_value = {"id": "order-1", "filled_avg_price": 185.0, "qty": 5.405}
 
-        entered = trigger.enter_new_trades(datetime.now())
+        entered = trigger.enter_new_trades(WHEN)
 
         assert len(entered) == 1
         assert entered[0]["side"] == "BUY"
-        trigger.broker.submit_market_buy.assert_called_once_with("AAPL", notional=1000.0)
+        trigger.broker.submit_market_buy.assert_called_once_with(
+            "AAPL", notional=1000.0, client_order_id=composite_entry_id("20261207", "AAPL", "BUY"),
+        )
         trigger.broker.submit_market_short.assert_not_called()
 
 
@@ -59,18 +65,30 @@ class TestEnterNewTradesShort:
     def test_places_qty_based_short(self, monkeypatch):
         trigger = _make_trigger()
         monkeypatch.setattr(trigger, "_compute_signals", lambda now: ([_report("XYZ", -0.7)], {"XYZ": 50.0}))
-        trigger.broker.submit_market_short.return_value = {"id": "order-2", "filled_avg_price": None, "qty": None}
+        trigger.broker.submit_market_short.return_value = {"id": "order-2", "filled_avg_price": 50.0, "qty": 20}
 
-        entered = trigger.enter_new_trades(datetime.now())
+        entered = trigger.enter_new_trades(WHEN)
 
         assert len(entered) == 1
         assert entered[0]["side"] == "SHORT"
         # $1000 trade size / $50 share price = 20 whole shares (shorts can't use notional orders)
-        trigger.broker.submit_market_short.assert_called_once_with("XYZ", qty=20)
+        trigger.broker.submit_market_short.assert_called_once_with(
+            "XYZ", qty=20, client_order_id=composite_entry_id("20261207", "XYZ", "SHORT"),
+        )
 
         log_kwargs = trigger.tracker.log_entry.call_args.kwargs
         assert log_kwargs["recommendation"] == "SHORT"
-        assert log_kwargs["entry_price"] == 50.0  # falls back to reference price when fill price is None
+        assert log_kwargs["entry_price"] == 50.0
+
+    def test_missing_fill_is_not_stored(self, monkeypatch):
+        trigger = _make_trigger()
+        monkeypatch.setattr(trigger, "_compute_signals", lambda now: ([_report("XYZ", -0.7)], {"XYZ": 50.0}))
+        trigger.broker.submit_market_short.return_value = {"id": "order-2", "filled_avg_price": None, "qty": None}
+
+        entered = trigger.enter_new_trades(WHEN)
+
+        assert entered == []
+        trigger.tracker.log_entry.assert_not_called()
 
     def test_skips_short_when_trade_size_cant_buy_one_share(self, monkeypatch):
         trigger = _make_trigger()

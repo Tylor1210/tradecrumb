@@ -584,6 +584,8 @@ def live(pt_config, sig_config, wl_config, once, poll_minutes, force):
         console.print(f"[red]{e}[/red]")
         sys.exit(1)
 
+    from signal_engine.ops.joblock import job_lock
+
     def tick():
         stamp = datetime.now().isoformat(timespec="seconds")
         if not force and not is_market_hours():
@@ -601,17 +603,21 @@ def live(pt_config, sig_config, wl_config, once, poll_minutes, force):
         if not result.get("entered") and not result.get("exited"):
             console.print(f"[dim]{stamp} — no action[/dim]")
 
-    if once:
-        tick()
-        return
-
-    console.print(f"[dim]Polling every {poll_minutes} min during market hours. Ctrl+C to stop.[/dim]\n")
-    try:
-        while True:
+    with job_lock("live") as acquired:
+        if not acquired:
+            console.print("[yellow]live: already running, skipping this overlap[/yellow]")
+            return
+        if once:
             tick()
-            _time.sleep(poll_minutes * 60)
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Stopped.[/yellow]")
+            return
+
+        console.print(f"[dim]Polling every {poll_minutes} min during market hours. Ctrl+C to stop.[/dim]\n")
+        try:
+            while True:
+                tick()
+                _time.sleep(poll_minutes * 60)
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Stopped.[/yellow]")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1308,13 +1314,15 @@ def weekly_cycle(phase, ws_config, rg_config, dry_run, print_cron):
     from signal_engine.data.news_client import FinnhubNewsClient
     from signal_engine.weekend_swing.data_store import IntradayBarStore
     from signal_engine.weekend_swing.tracker import WeekendSwingTracker
-    from signal_engine.weekend_swing.weekly_cycle import CRON_LINES, WeeklyCycle
+    from signal_engine.ops.joblock import job_lock
+    from signal_engine.weekend_swing.weekly_cycle import CRON_LINES, WeeklyCycle, auto_phases
 
     if print_cron:
         click.echo(CRON_LINES)
         return
 
     ws_cfg, rg_cfg = _load_config(ws_config), _load_config(rg_config)
+    pt_cfg = _load_config("paper_trading.yaml")
     try:
         alpaca = AlpacaDataClient()
     except EnvironmentError as e:
@@ -1327,9 +1335,97 @@ def weekly_cycle(phase, ws_config, rg_config, dry_run, print_cron):
         pass
 
     stamp = lambda msg: console.print(f"[dim]{datetime.now().isoformat(timespec='seconds')}[/dim] {msg}", highlight=False)
-    cycle = WeeklyCycle(ws_cfg, rg_cfg, alpaca, finnhub, IntradayBarStore(alpaca), WeekendSwingTracker(),
-                        dry_run=dry_run, log=stamp)
-    cycle.run(phase, pd.Timestamp.now(tz="UTC"))
+    cycle = WeeklyCycle(
+        ws_cfg, rg_cfg, alpaca, finnhub, IntradayBarStore(alpaca), WeekendSwingTracker(),
+        dry_run=dry_run, log=stamp, budget_cfg=pt_cfg.get("budget") or {},
+    )
+    now = pd.Timestamp.now(tz="UTC")
+    phases = auto_phases(now) if phase == "auto" else [phase]
+    if not phases:
+        stamp("nothing to do at this time")
+        return
+    for name in phases:
+        with job_lock(f"weekly-{name}") as got:
+            if not got:
+                stamp(f"{name}: already running, skipping this overlap")
+                continue
+            cycle.run(name, now)
+
+
+# ─────────────────────────────────────────────────────────────
+# STRATEGY PAUSE + SCORECARD
+# ─────────────────────────────────────────────────────────────
+
+@main.group()
+def strategy():
+    """List paper strategies, or re-enable one paused by the weekly loss rule."""
+
+
+@strategy.command("list")
+def strategy_list():
+    """Show each strategy, whether it is paused, and this week's dollar P&L."""
+    from signal_engine.paper_trading.governance import build_governance
+
+    pt_cfg = _load_config("paper_trading.yaml")
+    rows = build_governance(pt_cfg.get("budget") or {}).list_strategies()
+    table = Table(title="Paper strategies", box=box.ROUNDED)
+    table.add_column("Strategy")
+    table.add_column("Paused")
+    table.add_column("Week deployed", justify="right")
+    table.add_column("Week P&L", justify="right")
+    table.add_column("Reason")
+    for row in rows:
+        table.add_row(
+            row["strategy"],
+            "yes" if row["paused"] else "no",
+            f"${row['week_deployed']:,.2f}",
+            f"${row['week_pnl_dollars']:,.2f}",
+            row.get("paused_reason") or "",
+        )
+    console.print(table)
+    console.print("[dim]Paper trading only. This command does not place an order.[/dim]")
+
+
+@strategy.command("enable")
+@click.argument("name")
+def strategy_enable(name):
+    """Re-enable a strategy paused by the weekly loss rule. Does not place an order."""
+    from signal_engine.paper_trading.governance import KNOWN_STRATEGIES, build_governance
+
+    pt_cfg = _load_config("paper_trading.yaml")
+    gov = build_governance(pt_cfg.get("budget") or {})
+    known = set(KNOWN_STRATEGIES) | {row["strategy"] for row in gov.list_strategies()}
+    if name not in known:
+        console.print(f"[red]Unknown strategy: {name}[/red]")
+        sys.exit(1)
+    gov.enable(name)
+    console.print(f"[green]Enabled {name}[/green]")
+    console.print("[dim]Paper trading only. Enabling a strategy does not place an order.[/dim]")
+
+
+@main.command()
+@click.option("--config", "pt_config", default="paper_trading.yaml", help="Paper trading config")
+def scorecard(pt_config):
+    """Write the live-paper scorecard. Does not place orders."""
+    from signal_engine.paper_trading.governance import build_governance
+
+    pt_cfg = _load_config(pt_config)
+    gov = build_governance(pt_cfg.get("budget") or {})
+    path = gov.write_scorecard()
+    report = gov.build_scorecard()
+    table = Table(title=f"Live paper scorecard — {report['as_of']}", box=box.ROUNDED)
+    for col in ("Strategy", "Trades", "Win rate", "Dollar P&L", "Return", "Paused", "Eligible for review"):
+        table.add_column(col, justify="left" if col in ("Strategy", "Paused", "Eligible for review") else "right")
+    for row in report["strategies"]:
+        win = "n/a" if row["win_rate_pct"] is None else f"{row['win_rate_pct']:.1f}%"
+        ret = "n/a" if row["return_on_capital_pct"] is None else f"{row['return_on_capital_pct']:.1f}%"
+        table.add_row(
+            row["strategy"], str(row["closed_trades"]), win, f"${row['pnl_dollars']:,.2f}", ret,
+            "yes" if row["paused"] else "no", "yes" if row["eligible"] else "no",
+        )
+    console.print(table)
+    console.print(f"[dim]Wrote {path}[/dim]")
+    console.print("[dim]LIVE PAPER ONLY. Eligibility is a label. This command does not place an order.[/dim]")
 
 
 # ─────────────────────────────────────────────────────────────
