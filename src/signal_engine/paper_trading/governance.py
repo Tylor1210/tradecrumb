@@ -27,8 +27,10 @@ logger = logging.getLogger(__name__)
 MARKET_TZ = ZoneInfo("America/New_York")
 
 STRATEGY_COMPOSITE = "composite_day"
+STRATEGY_VWAP_EMA = "vwap_ema_pullback"
 KNOWN_STRATEGIES = (
     STRATEGY_COMPOSITE,
+    STRATEGY_VWAP_EMA,
     "prior_week_breakout",
     "overnight_range_breakout",
     "gap_strength",
