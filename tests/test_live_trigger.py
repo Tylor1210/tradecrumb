@@ -164,6 +164,57 @@ class TestBuyingPower:
         assert seen == [1500.0, 500.0]
 
 
+def test_another_lanes_position_does_not_block_the_ticker_but_uses_a_slot(monkeypatch):
+    trigger = _make_trigger({"max_positions": 2})
+    trigger.tracker.get_open_trades.return_value = [
+        {"ticker": "SPY", "strategy": "vwap_ema_pullback"},
+    ]
+    monkeypatch.setattr(trigger, "_compute_signals", lambda now: ([_report("SPY", 0.9)], {"SPY": 100.0}))
+    trigger.broker.submit_market_buy.return_value = {
+        "id": "order-1", "filled_avg_price": 100.0, "qty": 10, "status": "filled",
+    }
+
+    entered = trigger.enter_new_trades(WHEN)
+
+    assert [row["ticker"] for row in entered] == ["SPY"]
+
+
+def test_another_lane_still_counts_toward_max_positions(monkeypatch):
+    trigger = _make_trigger({"max_positions": 1})
+    trigger.tracker.get_open_trades.return_value = [
+        {"ticker": "QQQ", "strategy": "vwap_ema_pullback"},
+    ]
+    monkeypatch.setattr(trigger, "_compute_signals", lambda now: ([_report("AAPL", 0.9)], {"AAPL": 100.0}))
+
+    assert trigger.enter_new_trades(WHEN) == []
+    trigger.broker.submit_market_buy.assert_not_called()
+
+
+def test_flatten_pause_uses_the_trades_own_strategy():
+    trigger = _make_trigger()
+    trigger.governance = MagicMock()
+    when = WHEN.replace(hour=15, minute=45)
+    trigger.tracker.get_open_trades.return_value = [{
+        "hold_period": "intraday",
+        "strategy": "vwap_ema_pullback",
+        "ticker": "SPY",
+        "qty": 2,
+        "recommendation": "BUY",
+        "entry_price": 500.0,
+        "trade_id": "vwap-trade-9",
+    }]
+    trigger.broker.close_opened_qty.return_value = {
+        "filled_avg_price": 501.0, "qty": 2, "status": "filled",
+    }
+
+    closed = trigger.exit_intraday_positions(when)
+
+    assert [row["ticker"] for row in closed] == ["SPY"]
+    from signal_engine.paper_trading.orders import vwap_exit_id
+    assert trigger.broker.close_opened_qty.call_args.kwargs["client_order_id"] == vwap_exit_id("vwap-trade-9")
+    trigger.governance.evaluate_pause.assert_called_once_with("vwap_ema_pullback", when)
+
+
 def test_refresh_derives_notional_qty_and_drops_a_dead_order(tmp_path):
     from datetime import datetime as real_datetime
 

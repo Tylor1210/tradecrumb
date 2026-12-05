@@ -25,6 +25,7 @@ from signal_engine.paper_trading.orders import (
     place_order,
     require_fill_price,
     share_qty,
+    vwap_exit_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -172,12 +173,17 @@ class LiveDayTradeTrigger:
                 if not trade.get("entry_price"):
                     logger.warning("skip_reason=entry fill not recorded ticker=%s", trade["ticker"])
                     continue
+                exit_id = (
+                    vwap_exit_id(trade["trade_id"])
+                    if trade.get("strategy") == "vwap_ema_pullback"
+                    else composite_exit_id(trade["trade_id"])
+                )
                 order = place_order(
                     self.broker,
                     lambda cid, trade=trade, qty=qty, direction=direction: self.broker.close_opened_qty(
                         trade["ticker"], qty, direction, client_order_id=cid,
                     ),
-                    composite_exit_id(trade["trade_id"]),
+                    exit_id,
                 )
                 exit_price = require_fill_price(order)
                 if exit_price is None:
@@ -189,7 +195,7 @@ class LiveDayTradeTrigger:
                 closed.append({"ticker": trade["ticker"], "trade_id": trade["trade_id"], "outcome_pct": outcome})
                 gov = getattr(self, "governance", None)
                 if gov is not None:
-                    gov.evaluate_pause("composite_day", now)
+                    gov.evaluate_pause(trade.get("strategy") or "composite_day", now)
             except Exception as e:
                 logger.warning("Exit failed for %s: %s", trade["ticker"], e)
         return closed
@@ -197,8 +203,14 @@ class LiveDayTradeTrigger:
     # ── Entry ─────────────────────────────────────────────────────────────
 
     def enter_new_trades(self, now: datetime) -> list:
-        open_tickers = {t["ticker"] for t in self.tracker.get_open_trades()}
-        slots = self.max_positions - len(open_tickers)
+        open_trades = self.tracker.get_open_trades()
+        # Each lane skips only the names it already holds. A shared max_positions
+        # still counts every open trade, so two lanes cannot blow past the cap.
+        open_tickers = {
+            t["ticker"] for t in open_trades
+            if (t.get("strategy") or "composite_day") == "composite_day"
+        }
+        slots = self.max_positions - len(open_trades)
         if slots <= 0:
             return []
 
@@ -228,6 +240,8 @@ class LiveDayTradeTrigger:
         entered = []
         gov = getattr(self, "governance", None)
         account = self._account_snapshot() if gov is not None else None
+        # The VWAP pass runs after this one and must see cash this pass already took.
+        self._session_account = account
         session_day = self._session_day(now)
         for side, r in candidates:
             try:
@@ -377,10 +391,23 @@ class LiveDayTradeTrigger:
             result["skipped"] = "outside market hours"
             return result
 
+        self._session_account = None
         self._refresh_pending_entries()
+        try:
+            from signal_engine.strategies.vwap_ema_pullback import manage_open_positions
+
+            result["exited"].extend(manage_open_positions(self, now))
+        except Exception as exc:
+            logger.warning("vwap_ema_pullback manage failed: %s", exc)
         if not force and is_near_close(now):
-            result["exited"] = self.exit_intraday_positions(now)
+            result["exited"].extend(self.exit_intraday_positions(now))
         else:
-            result["entered"] = self.enter_new_trades(now)
+            result["entered"].extend(self.enter_new_trades(now))
+            try:
+                from signal_engine.strategies.vwap_ema_pullback import maybe_enter
+
+                result["entered"].extend(maybe_enter(self, now))
+            except Exception as exc:
+                logger.warning("vwap_ema_pullback entry pass failed: %s", exc)
 
         return result

@@ -576,6 +576,13 @@ def live(pt_config, sig_config, wl_config, once, poll_minutes, force):
         f" | execution threshold: {pt_cfg.get('execution_threshold', 0.55)}"
         f" | max positions: {pt_cfg.get('max_positions', 10)}[/dim]"
     )
+    vwap_cfg = pt_cfg.get("vwap_ema_pullback") or {}
+    if vwap_cfg.get("enabled"):
+        console.print(
+            "[dim]vwap_ema_pullback: on"
+            f" | ${float(vwap_cfg.get('trade_size', 1000)):.0f}"
+            " | 5-min | entries 09:45-15:00 ET | flat 15:45 ET[/dim]"
+        )
     console.print("[yellow]⚠️  Paper trading only — no live funds involved[/yellow]\n")
 
     try:
@@ -618,6 +625,54 @@ def live(pt_config, sig_config, wl_config, once, poll_minutes, force):
                 _time.sleep(poll_minutes * 60)
         except KeyboardInterrupt:
             console.print("\n[yellow]Stopped.[/yellow]")
+
+
+@main.command(name="vwap-backtest")
+@click.option("--days", default=60, type=int, help="Trading days of 5-minute bars to replay")
+def vwap_backtest(days):
+    """
+    Replay vwap_ema_pullback on SPY and QQQ 5-minute bars.
+
+    Backtest only. Uses the IEX feed. Does not place an order.
+    """
+    from datetime import timezone
+
+    from signal_engine.data.alpaca_client import AlpacaDataClient
+    from signal_engine.strategies.vwap_ema_pullback import load_cfg, run_backtest
+
+    pt_cfg = _load_config("paper_trading.yaml")
+    cfg = load_cfg(pt_cfg)
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=int(days * 1.7) + 15)
+    try:
+        alpaca = AlpacaDataClient()
+    except EnvironmentError as e:
+        console.print(f"[red]{e}[/red]")
+        sys.exit(1)
+
+    console.print()
+    console.rule("[bold cyan]vwap_ema_pullback backtest[/bold cyan]")
+    console.print("[yellow]BACKTEST ONLY. This does not read the paper log and does not place an order.[/yellow]")
+    console.print(f"[dim]SPY, QQQ | 5-minute bars | IEX feed | last {days} trading days | ${cfg['trade_size']:.0f} notional[/dim]")
+    with console.status("[bold green]Fetching 5-minute bars..."):
+        frames = alpaca.get_historical_bars(["SPY", "QQQ"], start, end, "5Min")
+    summary = run_backtest(frames, cfg, sessions=days, trade_size=cfg["trade_size"])
+    _print_rule_backtest(summary)
+    console.print("[dim]BACKTEST ONLY — not a live paper result.[/dim]\n")
+
+
+def _print_rule_backtest(summary: dict) -> None:
+    table = Table(box=box.ROUNDED)
+    table.add_column("Symbol")
+    table.add_column("Trades", justify="right")
+    table.add_column("Win rate", justify="right")
+    table.add_column("P&L", justify="right")
+    rows = list((summary.get("by_symbol") or {}).items()) + [("SPY+QQQ", summary)]
+    for symbol, row in rows:
+        win = "n/a" if row["win_rate_pct"] is None else f"{row['win_rate_pct']:.2f}%"
+        table.add_row(symbol, str(row["trade_count"]), win, f"${row['pnl_dollars']:,.2f}")
+    console.print(table)
+    console.print(f"[dim]Sessions in the window: {summary.get('sessions', 0)}[/dim]")
 
 
 # ─────────────────────────────────────────────────────────────

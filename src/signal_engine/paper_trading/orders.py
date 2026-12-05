@@ -36,6 +36,15 @@ def weekend_exit_id(signal_id: str) -> str:
     return client_order_id("wsx", signal_id)
 
 
+def vwap_entry_id(day: str, ticker: str, side: str, bar_hhmm: str) -> str:
+    """One VWAP/EMA entry per symbol, side, session date, and signal bar."""
+    return client_order_id("vw", day, ticker.upper(), side.upper(), bar_hhmm)
+
+
+def vwap_exit_id(trade_id: str) -> str:
+    return client_order_id("vwx", trade_id)
+
+
 def is_duplicate_client_order(exc: BaseException) -> bool:
     text = str(exc).lower()
     return "client_order_id" in text or "duplicate" in text

@@ -66,3 +66,20 @@ report_output_dir: "reports/paper/"      # daily summary reports
 budget:
   monthly_risk_dollars: null
   max_open_notional: 20000
+
+# ─────────────────────────────────────────────────
+# VWAP / EMA PULLBACK (weekday 5-minute day trades)
+# Runs inside `signal-engine live` on the same 15-minute clock.
+# Paper only. enabled: false stops new entries. An open position
+# still exits on its stop, its 2R target, or the 15:45 ET flatten.
+# Session VWAP is computed from regular-session bars (09:30 ET on).
+# ─────────────────────────────────────────────────
+vwap_ema_pullback:
+  enabled: true
+  trade_size: 1000.0
+  pullback_tolerance_pct: 0.1   # bar low/high within this percent of EMA9, EMA20, or VWAP
+  target_r: 2.0
+  stop_buffer_pct: 0.05         # stop sits this percent beyond the pullback extreme or VWAP
+  entry_after_et: "09:45"
+  entry_before_et: "15:00"
+  flatten_et: "15:45"
