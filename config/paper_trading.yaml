@@ -66,3 +66,24 @@ report_output_dir: "reports/paper/"      # daily summary reports
 budget:
   monthly_risk_dollars: null
   max_open_notional: 20000
+
+# ─────────────────────────────────────────────────
+# RSI(2) PULLBACK (SPY and QQQ, multi-day)
+# The weekday live job checks this during 15:45-15:55 ET.
+# Paper only. Long only. enabled: false stops new entries.
+# An open position is not closed by the 15:45 day-trade flatten.
+# It exits when the close is above the 5-day average, after five
+# trading days, or at a 5% stop.
+# ─────────────────────────────────────────────────
+rsi2_pullback:
+  enabled: true
+  trade_size: 1000.0
+  symbols: [SPY, QQQ]
+  rsi_period: 2
+  rsi_entry_below: 10
+  trend_sma: 200
+  exit_sma: 5
+  max_hold_trading_days: 5
+  stop_pct: 5.0
+  entry_window_start_et: "15:45"
+  entry_window_end_et: "15:55"

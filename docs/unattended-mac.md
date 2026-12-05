@@ -30,7 +30,7 @@ These are LaunchAgents, so they run when the `admin` user is logged in. Turn on 
 - `trigger` submits only during Monday 09:30–16:00 US Eastern. Outside that window it exits without orders. If Monday has no saved scan, the trigger runs the scan first
 - `manage` checks stops during the weekday session and flattens Friday positions from 15:45 Eastern, while the market can still fill. A flatten missed because the Mac was asleep is sent on the next weekday session, not over the weekend
 - `review` runs Friday after the close, or on the weekend
-- `live --once` skips outside regular hours, and the 15:45 run closes the day's positions
+- `live --once` skips outside regular hours, and the 15:45 run closes the day's intraday positions. When `rsi2_pullback` is enabled, that same run can open a multi-day SPY or QQQ position. Those positions stay open through the flatten and exit on their own rules
 
 ## Keys
 

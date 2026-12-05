@@ -36,6 +36,15 @@ def weekend_exit_id(signal_id: str) -> str:
     return client_order_id("wsx", signal_id)
 
 
+def rsi2_entry_id(day: str, ticker: str) -> str:
+    """One RSI(2) entry per symbol and session date."""
+    return client_order_id("r2", day, ticker.upper())
+
+
+def rsi2_exit_id(trade_id: str) -> str:
+    return client_order_id("r2x", trade_id)
+
+
 def is_duplicate_client_order(exc: BaseException) -> bool:
     text = str(exc).lower()
     return "client_order_id" in text or "duplicate" in text
