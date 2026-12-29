@@ -232,6 +232,18 @@ class WeekendSwingTracker:
             conn.commit()
             return cur.rowcount > 0
 
+    def correct_fill(self, signal_id: str, qty: float, entry_price: float) -> None:
+        """Replace a part-filled count and price with the opening order's final ones."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                UPDATE weekend_signals SET qty = ?, entry_price = ?, notional = ?
+                WHERE signal_id = ? AND status = 'SUBMITTED'
+                """,
+                (qty, entry_price, round(qty * entry_price, 2), signal_id),
+            )
+            conn.commit()
+
     def close_signal(
         self, signal_id: str, exit_price: float, exit_reason: str, exit_date: Optional[datetime] = None
     ) -> Optional[float]:

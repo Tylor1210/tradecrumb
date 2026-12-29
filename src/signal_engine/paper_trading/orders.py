@@ -6,8 +6,11 @@ Ids are at most 48 characters and use only letters, digits, hyphens, and
 underscores.
 """
 
+import logging
 import re
 from typing import Callable, Optional
+
+logger = logging.getLogger(__name__)
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -68,6 +71,11 @@ def order_is_dead(order: Optional[dict]) -> bool:
     return any(word in status for word in ("cancel", "reject", "expire", "suspend"))
 
 
+def order_is_filling(order: Optional[dict]) -> bool:
+    """True when some shares have filled and more may follow."""
+    return "partial" in str((order or {}).get("status") or "").lower()
+
+
 def place_order(broker, make_submit: Callable[[str], dict], base_id: str, attempts: int = 8) -> dict:
     """
     Submit `base_id`, or the next suffix when that order died without a fill.
@@ -108,6 +116,24 @@ def share_qty(order: Optional[dict], notional: Optional[float] = None) -> float:
         except (TypeError, ValueError):
             return 0.0
     return 0.0
+
+
+def final_entry(broker, order_id: Optional[str], qty: float, price: float) -> Optional[tuple]:
+    """
+    Shares and average price the opening order ended with, or None while it is still filling.
+
+    Read again at close time because the recorded count can be from a part fill.
+    If the order cannot be read, the recorded values are used: closing most of a
+    position is safer than not closing it.
+    """
+    order = broker.get_order(order_id) if order_id else None
+    if not isinstance(order, dict):
+        logger.warning("opening order %s not readable; closing the recorded %s shares", order_id, qty)
+        return qty, price
+    if order_is_filling(order):
+        return None
+    final_price, final_qty = require_fill_price(order), float(order.get("filled_qty") or 0)
+    return (final_qty, final_price) if final_price and final_qty > 0 else (qty, price)
 
 
 def require_fill_price(order: Optional[dict]) -> Optional[float]:

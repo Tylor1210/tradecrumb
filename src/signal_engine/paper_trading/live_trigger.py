@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 from signal_engine.paper_trading.orders import (
     composite_entry_id,
     composite_exit_id,
+    final_entry,
     order_is_dead,
     place_order,
     require_fill_price,
@@ -172,6 +173,14 @@ class LiveDayTradeTrigger:
                 if not trade.get("entry_price"):
                     logger.warning("skip_reason=entry fill not recorded ticker=%s", trade["ticker"])
                     continue
+                # A day trade's id is its opening order's id.
+                entry = final_entry(self.broker, trade["trade_id"], qty, float(trade["entry_price"]))
+                if entry is None:
+                    logger.warning("skip_reason=entry still filling ticker=%s", trade["ticker"])
+                    continue
+                if entry != (qty, float(trade["entry_price"])):
+                    qty = entry[0]
+                    self.tracker.update_fill(trade["trade_id"], entry[1], qty, round(qty * entry[1], 2))
                 order = place_order(
                     self.broker,
                     lambda cid, trade=trade, qty=qty, direction=direction: self.broker.close_opened_qty(

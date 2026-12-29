@@ -982,12 +982,19 @@ def api_weekend_close(signal_id: str, body: WeekendSwingClose):
         raise HTTPException(status_code=404, detail="No active position with that signal_id")
 
     try:
-        from signal_engine.paper_trading.orders import place_order, require_fill_price, weekend_exit_id
+        from signal_engine.paper_trading.orders import final_entry, place_order, require_fill_price, weekend_exit_id
 
         broker = PaperTradingBroker()
         qty = float(signal.get("qty") or 0)
         if qty <= 0:
             raise HTTPException(status_code=409, detail="this lane has no recorded share quantity to close")
+        recorded = (qty, float(signal.get("entry_price") or 0))
+        entry = final_entry(broker, signal.get("broker_trade_id"), *recorded)
+        if entry is None:
+            raise HTTPException(status_code=409, detail="the opening order is still filling; try again in a moment")
+        if entry != recorded:
+            qty = entry[0]
+            tracker.correct_fill(signal_id, *entry)
         order = place_order(
             broker,
             lambda cid: broker.close_opened_qty(
