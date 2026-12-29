@@ -982,7 +982,7 @@ def api_weekend_close(signal_id: str, body: WeekendSwingClose):
         raise HTTPException(status_code=404, detail="No active position with that signal_id")
 
     try:
-        from signal_engine.paper_trading.orders import final_entry, place_order, require_fill_price, weekend_exit_id
+        from signal_engine.paper_trading.orders import close_fully, final_entry, weekend_exit_id
 
         broker = PaperTradingBroker()
         qty = float(signal.get("qty") or 0)
@@ -995,16 +995,16 @@ def api_weekend_close(signal_id: str, body: WeekendSwingClose):
         if entry != recorded:
             qty = entry[0]
             tracker.correct_fill(signal_id, *entry)
-        order = place_order(
+        exit_price = close_fully(
             broker,
-            lambda cid: broker.close_opened_qty(
-                signal["ticker"], qty, signal.get("direction") or "long", client_order_id=cid,
+            lambda cid, left: broker.close_opened_qty(
+                signal["ticker"], left, signal.get("direction") or "long", client_order_id=cid,
             ),
             weekend_exit_id(signal_id),
+            qty,
         )
-        exit_price = require_fill_price(order)
         if exit_price is None:
-            raise HTTPException(status_code=409, detail="close order has no fill price yet; try again")
+            raise HTTPException(status_code=409, detail="not every share has closed yet; try again in a moment")
     except HTTPException:
         raise
     except EnvironmentError as e:

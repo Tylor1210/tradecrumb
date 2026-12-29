@@ -34,6 +34,7 @@ from signal_engine.market_regime.provider import RegimeProvider
 from signal_engine.market_regime.store import RegimeStore
 from signal_engine.paper_trading.orders import (
     client_order_id,
+    close_fully,
     final_entry,
     order_is_dead,
     place_order,
@@ -473,16 +474,16 @@ class WeeklyCycle:
                 qty = entry[0]
                 self.tracker.correct_fill(s["signal_id"], *entry)
                 self.log(f"close {s['ticker']}: share count corrected {recorded[0]:g} -> {qty:g}")
-            order = place_order(
+            exit_price = close_fully(
                 self.broker,
-                lambda cid: self.broker.close_opened_qty(
-                    s["ticker"], qty, s.get("direction") or "long", client_order_id=cid,
+                lambda cid, left: self.broker.close_opened_qty(
+                    s["ticker"], left, s.get("direction") or "long", client_order_id=cid,
                 ),
                 weekend_exit_id(s["signal_id"]),
+                qty,
             )
-            exit_price = require_fill_price(order)
             if exit_price is None:
-                self.log(f"close {s['ticker']}: no fill price yet; will retry")
+                self.log(f"close {s['ticker']}: not every share has closed yet; will retry")
                 return 0
             out = self.tracker.close_signal(s["signal_id"], exit_price=exit_price, exit_reason=reason)
             self.log(f"closed: {s['ticker']} {reason} {out:+.2f}%")

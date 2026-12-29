@@ -94,6 +94,35 @@ def place_order(broker, make_submit: Callable[[str], dict], base_id: str, attemp
     return last
 
 
+def close_fully(broker, send: Callable[[str, float], dict], base_id: str, qty: float, attempts: int = 8) -> Optional[float]:
+    """
+    Close `qty` shares and return the average price, or None while any are still open.
+
+    Adds up every closing order already sent for this trade (`base_id`, `base_id-2`, ...)
+    and sends only what is missing, so an earlier order for fewer shares, or one
+    canceled partway, cannot end the trade with shares left over.
+    """
+    closed, value = 0.0, 0.0
+    for n in range(attempts):
+        cid = base_id if n == 0 else client_order_id(base_id, str(n + 1))
+        left = round(qty - closed, 9)       # Alpaca keeps nine decimals
+        # Look first: resending a used id could be refused for lack of shares before it is refused as a duplicate.
+        order = broker.get_order_by_client_id(cid)
+        if not isinstance(order, dict):
+            order = submit_or_load(broker, lambda cid=cid, left=left: send(cid, left), cid)
+        price = require_fill_price(order)
+        if order_is_filling(order) or (price is None and not order_is_dead(order)):
+            return None
+        if price:
+            filled = share_qty(order) or left
+            closed += filled
+            value += filled * price
+        if qty - closed < 1e-6:
+            return value / closed
+    logger.error("%s: %s of %s shares still open after %s closing orders", base_id, qty - closed, qty, attempts)
+    return None
+
+
 def share_qty(order: Optional[dict], notional: Optional[float] = None) -> float:
     """Shares filled. Notional orders often omit qty and only send filled_qty, or neither."""
     if not order:

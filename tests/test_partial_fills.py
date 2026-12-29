@@ -8,7 +8,7 @@ import pytest
 
 from signal_engine.paper_trading.broker import PaperTradingBroker
 from signal_engine.paper_trading.live_trigger import LiveDayTradeTrigger
-from signal_engine.paper_trading.orders import final_entry, share_qty
+from signal_engine.paper_trading.orders import close_fully, final_entry, share_qty
 from signal_engine.weekend_swing import weekly_cycle
 from signal_engine.weekend_swing.tracker import WeekendSwingTracker
 
@@ -131,6 +131,7 @@ def test_day_lane_corrects_the_count_before_closing():
 
 def test_day_lane_waits_while_the_opening_order_is_still_filling():
     trigger = _day_trigger({"status": "partially_filled", "filled_qty": 2.0, "filled_avg_price": 101.0})
+    trigger.EXIT_LIMIT_SEC = 0
     assert trigger.exit_intraday_positions(datetime(2026, 12, 7, 15, 50)) == []
     trigger.broker.close_opened_qty.assert_not_called()
 
@@ -152,3 +153,72 @@ def test_the_dashboard_close_button_uses_the_final_count(tmp_path, monkeypatch, 
         with pytest.raises(HTTPException) as error:
             server.api_weekend_close(sid, server.WeekendSwingClose())
         assert error.value.status_code == 409 and tracker.get_signal(sid)["status"] == "SUBMITTED"
+
+
+# --- Closing orders that do not cover the whole trade
+
+class _Exits:
+    """Remembers closing orders by id, like Alpaca: a used id cannot be sent again."""
+    def __init__(self, known=(), results=()):
+        self.orders, self.results, self.sent = dict(known), list(results), []
+
+    def get_order_by_client_id(self, cid):
+        return self.orders.get(cid)
+
+    def close_opened_qty(self, symbol, qty, direction, client_order_id=None):
+        assert client_order_id not in self.orders, "duplicate client_order_id"
+        self.sent.append((client_order_id, qty))
+        order = self.results.pop(0) if self.results else _done(qty)
+        self.orders[client_order_id] = order
+        return order
+
+
+def _done(qty, price=11.0, status="filled"):
+    return {"id": "x", "status": status, "filled_qty": qty, "qty": qty, "filled_avg_price": price if qty else None}
+
+
+def _close(broker, qty=76.489296636):
+    return close_fully(broker, lambda cid, n: broker.close_opened_qty("RIVN", n, "long", client_order_id=cid), "wsx-1", qty)
+
+
+def test_an_earlier_smaller_exit_is_topped_up():
+    broker = _Exits(known={"wsx-1": _done(6.0, price=10.0)})
+    assert _close(broker) == pytest.approx((6*10+70.489296636*11)/76.489296636)
+    assert broker.sent == [("wsx-1-2", 70.489296636)]
+
+
+def test_an_exit_canceled_partway_is_topped_up():
+    broker = _Exits(results=[_done(50.0, status="canceled")])
+    assert _close(broker) == pytest.approx(11) and [q for _, q in broker.sent] == [76.489296636, 26.489296636]
+
+
+@pytest.mark.parametrize("working", [_done(20.0, status="partially_filled"), _done(0, status="accepted")])
+def test_a_working_exit_is_not_sent_twice_or_called_finished(working):
+    broker = _Exits(results=[working])
+    assert _close(broker) is None and _close(broker) is None and len(broker.sent) == 1
+
+
+def test_an_exit_that_died_unfilled_is_replaced():
+    broker = _Exits(results=[_done(0, status="OrderStatus.CANCELED")])
+    assert _close(broker) == 11 and [q for _, q in broker.sent] == [76.489296636]*2
+
+
+def test_weekly_trade_stays_open_until_the_whole_count_is_closed(tmp_path, monkeypatch):
+    cycle, tracker, sid = _cycle(tmp_path, monkeypatch, {"status": "filled", "filled_qty": 80.0, "filled_avg_price": 10.0})
+    cycle._broker.get_order_by_client_id.side_effect = lambda cid: _done(6.0) if cid == f"wsx-{sid}" else None
+    cycle._broker.close_opened_qty.return_value = _done(20.0, status="partially_filled")
+    assert cycle._close(tracker.get_signal(sid), "friday_close", None) == 0
+    assert cycle._broker.close_opened_qty.call_args.args[1] == 74
+    assert tracker.get_signal(sid)["status"] == "SUBMITTED"
+
+
+def test_day_lane_retries_in_the_same_run_because_no_later_run_closes():
+    trigger = _day_trigger(None)
+    trigger.EXIT_RETRY_SEC = 0
+    trigger.broker.get_order.side_effect = [
+        {"status": "partially_filled", "filled_qty": 2.0, "filled_avg_price": 101.0},
+        {"status": "filled", "filled_qty": 4.5, "filled_avg_price": 101.0},
+    ]
+    assert len(trigger.exit_intraday_positions(datetime(2026, 12, 7, 15, 50))) == 1
+    assert trigger.broker.close_opened_qty.call_args.args[:3] == ("AAPL", 4.5, "long")
+    trigger.tracker.log_exit.assert_called_once()
