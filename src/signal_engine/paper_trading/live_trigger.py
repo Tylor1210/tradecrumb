@@ -173,9 +173,9 @@ class LiveDayTradeTrigger:
         begun = time.monotonic()
         until_close = (_at(now, *MARKET_CLOSE) - now).total_seconds()
         last_retry = begun + min(self.EXIT_LIMIT_SEC, until_close - self.EXIT_MARGIN_SEC)
-        deadline = begun + until_close
+        closes_at = deadline = begun + until_close
         while True:
-            done, waiting = self._exit_round(waiting, now, deadline)
+            done, waiting = self._exit_round(waiting, now, deadline, closes_at)
             closed += done
             if not waiting or time.monotonic() + self.EXIT_RETRY_SEC >= last_retry:
                 break
@@ -185,8 +185,8 @@ class LiveDayTradeTrigger:
             logger.error("day trade NOT closed, still open: %s", trade["ticker"])
         return closed
 
-    def _exit_round(self, trades: list, now: datetime, deadline: float) -> tuple:
-        """Try to close each trade once, until `deadline`. Returns the closed ones and those worth trying again."""
+    def _exit_round(self, trades: list, now: datetime, deadline: float, closes_at: float) -> tuple:
+        """Try to close each trade once, starting none after `deadline`. Returns the closed ones and those worth trying again."""
         closed, waiting = [], []
         for trade in trades:
             if trade.get("hold_period") != "intraday":
@@ -213,11 +213,16 @@ class LiveDayTradeTrigger:
                     qty = entry[0]
                     self.tracker.update_fill(trade["trade_id"], entry[1], qty, round(qty * entry[1], 2))
                     trade = {**trade, "qty": qty, "entry_price": entry[1]}      # a retry starts from the corrected count
+
+                def send(cid, left, trade=trade, direction=direction):
+                    # Checked per order: the lookups before it can be slow.
+                    if time.monotonic() >= closes_at:
+                        raise RuntimeError("market closed before the closing order was sent")
+                    return self.broker.close_opened_qty(trade["ticker"], left, direction, client_order_id=cid)
+
                 exit_price = close_fully(
                     self.broker,
-                    lambda cid, left, trade=trade, direction=direction: self.broker.close_opened_qty(
-                        trade["ticker"], left, direction, client_order_id=cid,
-                    ),
+                    send,
                     composite_exit_id(trade["trade_id"]),
                     qty,
                 )

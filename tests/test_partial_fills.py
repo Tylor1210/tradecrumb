@@ -265,3 +265,18 @@ def test_a_slow_first_trade_does_not_push_the_next_one_past_the_close(monkeypatc
     trigger.broker.close_opened_qty.side_effect = slow
     closed = trigger.exit_intraday_positions(datetime(2026, 12, 7, 15, 59, 30))
     assert [t["ticker"] for t in closed] == ["AAPL"] and trigger.broker.close_opened_qty.call_count == 1
+
+
+@pytest.mark.parametrize("first", [None, _done(0.5, status="canceled")])
+def test_a_slow_lookup_cannot_push_an_order_past_the_close(monkeypatch, first):
+    clock = _clock(monkeypatch, 15)
+    trigger = _day_trigger({"status": "filled", "filled_qty": 1.0, "filled_avg_price": 100.0})
+    found = [first]
+
+    def lookup(_cid):
+        clock["t"] += 40
+        return found.pop() if found else None
+    trigger.broker.get_order_by_client_id.side_effect = lookup
+    assert trigger.exit_intraday_positions(datetime(2026, 12, 7, 15, 59, 30)) == []
+    trigger.broker.close_opened_qty.assert_not_called()
+    trigger.tracker.log_exit.assert_not_called()
