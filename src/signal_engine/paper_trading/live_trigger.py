@@ -64,9 +64,10 @@ class LiveDayTradeTrigger:
     """Signal-driven, fixed-notional paper day trading."""
 
     # WHY retry here: only the 15:45 run closes day trades, so a close left for
-    # "next time" would be held overnight. The limit ends before 16:00, after
-    # which a new order would wait for the next open.
+    # "next time" would be held overnight. Nothing is sent after 16:00, because
+    # that order would wait for the next open. Retries stop a little earlier.
     EXIT_LIMIT_SEC = 600
+    EXIT_MARGIN_SEC = 20
     EXIT_RETRY_SEC = 15
 
     def __init__(self, pt_config: dict, sig_config: dict, wl_config: dict):
@@ -170,18 +171,22 @@ class LiveDayTradeTrigger:
     def exit_intraday_positions(self, now: datetime) -> list:
         closed, waiting = [], self.tracker.get_open_trades()
         begun = time.monotonic()
+        until_close = (_at(now, *MARKET_CLOSE) - now).total_seconds()
+        last_retry = begun + min(self.EXIT_LIMIT_SEC, until_close - self.EXIT_MARGIN_SEC)
+        deadline = begun + until_close
         while True:
-            done, waiting = self._exit_round(waiting, now)
+            done, waiting = self._exit_round(waiting, now, deadline)
             closed += done
-            if not waiting or time.monotonic() - begun >= self.EXIT_LIMIT_SEC:
+            if not waiting or time.monotonic() + self.EXIT_RETRY_SEC >= last_retry:
                 break
             time.sleep(self.EXIT_RETRY_SEC)
+            deadline = last_retry
         for trade in waiting:
             logger.error("day trade NOT closed, still open: %s", trade["ticker"])
         return closed
 
-    def _exit_round(self, trades: list, now: datetime) -> tuple:
-        """Try to close each trade once. Returns the closed ones and those worth trying again."""
+    def _exit_round(self, trades: list, now: datetime, deadline: float) -> tuple:
+        """Try to close each trade once, until `deadline`. Returns the closed ones and those worth trying again."""
         closed, waiting = [], []
         for trade in trades:
             if trade.get("hold_period") != "intraday":
@@ -189,6 +194,9 @@ class LiveDayTradeTrigger:
             qty = float(trade.get("qty") or 0)
             if qty <= 0:
                 logger.warning("skip_reason=no lane qty to close ticker=%s", trade["ticker"])
+                continue
+            if time.monotonic() >= deadline:
+                waiting.append(trade)
                 continue
             direction = "short" if trade.get("recommendation") == "SHORT" else "long"
             try:
@@ -204,6 +212,7 @@ class LiveDayTradeTrigger:
                 if entry != (qty, float(trade["entry_price"])):
                     qty = entry[0]
                     self.tracker.update_fill(trade["trade_id"], entry[1], qty, round(qty * entry[1], 2))
+                    trade = {**trade, "qty": qty, "entry_price": entry[1]}      # a retry starts from the corrected count
                 exit_price = close_fully(
                     self.broker,
                     lambda cid, left, trade=trade, direction=direction: self.broker.close_opened_qty(
@@ -413,7 +422,7 @@ class LiveDayTradeTrigger:
 
         self._refresh_pending_entries()
         if not force and is_near_close(now):
-            result["exited"] = self.exit_intraday_positions(now)
+            result["exited"] = self.exit_intraday_positions(datetime.now(MARKET_TZ))   # the refresh above can take a while
         else:
             result["entered"] = self.enter_new_trades(now)
 

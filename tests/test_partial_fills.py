@@ -222,3 +222,46 @@ def test_day_lane_retries_in_the_same_run_because_no_later_run_closes():
     assert len(trigger.exit_intraday_positions(datetime(2026, 12, 7, 15, 50))) == 1
     assert trigger.broker.close_opened_qty.call_args.args[:3] == ("AAPL", 4.5, "long")
     trigger.tracker.log_exit.assert_called_once()
+
+
+def test_a_retry_keeps_the_corrected_count_when_the_opening_order_is_unreadable():
+    trigger = _day_trigger(None)
+    trigger.EXIT_RETRY_SEC = 0
+    trigger.broker.get_order.side_effect = [{"status": "filled", "filled_qty": 4.5, "filled_avg_price": 101.0}, None]
+    trigger.broker.get_order_by_client_id.return_value = None
+    trigger.broker.close_opened_qty.side_effect = [_done(0, status="accepted"), _done(4.5)]
+    assert len(trigger.exit_intraday_positions(datetime(2026, 12, 7, 15, 50))) == 1
+    assert [c.args[1] for c in trigger.broker.close_opened_qty.call_args_list] == [4.5, 4.5]
+
+
+def _clock(monkeypatch, step):
+    """Each sleep moves the clock by `step` seconds."""
+    from signal_engine.paper_trading import live_trigger
+    clock = {"t": 0.0}
+    monkeypatch.setattr(live_trigger, "time", SimpleNamespace(
+        monotonic=lambda: clock["t"], sleep=lambda _s: clock.update(t=clock["t"] + step)))
+    return clock
+
+
+def test_a_late_run_sends_nothing_after_the_market_closes(monkeypatch):
+    clock = _clock(monkeypatch, 15)
+    trigger = _day_trigger({"status": "partially_filled", "filled_qty": 2.0, "filled_avg_price": 101.0})
+    asked = []
+    trigger.broker.get_order.side_effect = lambda _id: asked.append(clock["t"]) or trigger.broker.get_order.return_value
+    assert trigger.exit_intraday_positions(datetime(2026, 12, 7, 15, 58)) == []
+    assert len(asked) > 1 and max(asked) < 120
+
+
+def test_a_slow_first_trade_does_not_push_the_next_one_past_the_close(monkeypatch):
+    clock = _clock(monkeypatch, 15)
+    trigger = _day_trigger({"status": "filled", "filled_qty": 1.0, "filled_avg_price": 100.0})
+    trade = trigger.tracker.get_open_trades.return_value[0]
+    trigger.tracker.get_open_trades.return_value = [trade, {**trade, "ticker": "MSFT", "trade_id": "o2"}]
+    trigger.broker.get_order_by_client_id.return_value = None
+
+    def slow(_symbol, qty, _direction, client_order_id=None):
+        clock["t"] += 40
+        return _done(qty)
+    trigger.broker.close_opened_qty.side_effect = slow
+    closed = trigger.exit_intraday_positions(datetime(2026, 12, 7, 15, 59, 30))
+    assert [t["ticker"] for t in closed] == ["AAPL"] and trigger.broker.close_opened_qty.call_count == 1
