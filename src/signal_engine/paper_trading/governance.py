@@ -27,8 +27,10 @@ logger = logging.getLogger(__name__)
 MARKET_TZ = ZoneInfo("America/New_York")
 
 STRATEGY_COMPOSITE = "composite_day"
+STRATEGY_RSI2 = "rsi2_pullback"
 KNOWN_STRATEGIES = (
     STRATEGY_COMPOSITE,
+    STRATEGY_RSI2,
     "prior_week_breakout",
     "overnight_range_breakout",
     "gap_strength",

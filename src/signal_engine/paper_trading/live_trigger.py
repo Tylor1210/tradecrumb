@@ -19,12 +19,14 @@ from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+from signal_engine.paper_trading.lanes import LaneBookError, opposite_side_held, weekend_submitted
 from signal_engine.paper_trading.orders import (
     close_fully,
     composite_entry_id,
     composite_exit_id,
     final_entry,
     order_is_dead,
+    order_is_filling,
     place_order,
     require_fill_price,
     share_qty,
@@ -236,7 +238,7 @@ class LiveDayTradeTrigger:
                 closed.append({"ticker": trade["ticker"], "trade_id": trade["trade_id"], "outcome_pct": outcome})
                 gov = getattr(self, "governance", None)
                 if gov is not None:
-                    gov.evaluate_pause("composite_day", now)
+                    gov.evaluate_pause(trade.get("strategy") or "composite_day", now)
             except Exception as e:
                 logger.warning("Exit failed for %s: %s", trade["ticker"], e)
                 waiting.append(trade)
@@ -245,17 +247,34 @@ class LiveDayTradeTrigger:
     # ── Entry ─────────────────────────────────────────────────────────────
 
     def enter_new_trades(self, now: datetime) -> list:
-        open_tickers = {t["ticker"] for t in self.tracker.get_open_trades()}
-        slots = self.max_positions - len(open_tickers)
+        open_trades = self.tracker.get_open_trades()
+        # Each lane skips only the names it already holds. A shared max_positions
+        # still counts every open trade, so two lanes cannot blow past the cap.
+        open_tickers = {
+            t["ticker"] for t in open_trades
+            if (t.get("strategy") or "composite_day") == "composite_day"
+        }
+        slots = self.max_positions - len(open_trades)
         if slots <= 0:
             return []
 
         reports, last_prices = self._compute_signals(now)
+        try:
+            weekend = weekend_submitted()
+        except LaneBookError:
+            logger.warning("skip_reason=weekly lane book unreadable")
+            return []
         long_candidates = [
-            r for r in reports if r.composite_score >= self.execution_threshold and r.ticker not in open_tickers
+            r for r in reports
+            if r.composite_score >= self.execution_threshold
+            and r.ticker not in open_tickers
+            and not opposite_side_held(r.ticker, "long", open_trades, weekend)
         ]
         short_candidates = [
-            r for r in reports if r.composite_score <= -self.execution_threshold and r.ticker not in open_tickers
+            r for r in reports
+            if r.composite_score <= -self.execution_threshold
+            and r.ticker not in open_tickers
+            and not opposite_side_held(r.ticker, "short", open_trades, weekend)
         ]
         long_candidates.sort(key=lambda r: r.composite_score, reverse=True)
         short_candidates.sort(key=lambda r: r.composite_score)
@@ -276,6 +295,9 @@ class LiveDayTradeTrigger:
         entered = []
         gov = getattr(self, "governance", None)
         account = self._account_snapshot() if gov is not None else None
+        # A later pass in this tick, including the close-window RSI(2) check,
+        # must see cash this pass already took.
+        self._session_account = account
         session_day = self._session_day(now)
         for side, r in candidates:
             try:
@@ -409,6 +431,8 @@ class LiveDayTradeTrigger:
             if order_is_dead(order) and not require_fill_price(order):
                 self.tracker.abandon_open(trade["trade_id"], "entry order ended without a fill")
                 continue
+            if order_is_filling(order):
+                continue
             price = require_fill_price(order)
             qty = share_qty(order, trade.get("notional"))
             if not price or qty <= 0:
@@ -425,10 +449,32 @@ class LiveDayTradeTrigger:
             result["skipped"] = "outside market hours"
             return result
 
+        self._session_account = None
         self._refresh_pending_entries()
+        try:
+            from signal_engine.strategies.rsi2_pullback import manage_open_positions
+
+            result["exited"].extend(manage_open_positions(self, now))
+        except Exception as exc:
+            logger.warning("rsi2_pullback manage failed: %s", exc)
+        # The 15:45 run can spend several minutes retrying day-trade closes.
+        # RSI(2) entries and close-window exits have to run while 15:45-15:55 ET
+        # is still open, so the entry check goes before that retry loop.
         if not force and is_near_close(now):
-            result["exited"] = self.exit_intraday_positions(datetime.now(MARKET_TZ))   # the refresh above can take a while
+            try:
+                from signal_engine.strategies.rsi2_pullback import maybe_enter
+
+                result["entered"].extend(maybe_enter(self, now))
+            except Exception as exc:
+                logger.warning("rsi2_pullback entry pass failed: %s", exc)
+            result["exited"].extend(self.exit_intraday_positions(datetime.now(MARKET_TZ)))
         else:
-            result["entered"] = self.enter_new_trades(now)
+            result["entered"].extend(self.enter_new_trades(now))
+            try:
+                from signal_engine.strategies.rsi2_pullback import maybe_enter
+
+                result["entered"].extend(maybe_enter(self, now))
+            except Exception as exc:
+                logger.warning("rsi2_pullback entry pass failed: %s", exc)
 
         return result

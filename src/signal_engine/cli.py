@@ -576,6 +576,13 @@ def live(pt_config, sig_config, wl_config, once, poll_minutes, force):
         f" | execution threshold: {pt_cfg.get('execution_threshold', 0.55)}"
         f" | max positions: {pt_cfg.get('max_positions', 10)}[/dim]"
     )
+    rsi_cfg = pt_cfg.get("rsi2_pullback") or {}
+    if rsi_cfg.get("enabled"):
+        console.print(
+            "[dim]rsi2_pullback: on"
+            f" | ${float(rsi_cfg.get('trade_size', 1000)):.0f}"
+            " | SPY QQQ | entries 15:45-15:55 ET | multi-day hold[/dim]"
+        )
     console.print("[yellow]⚠️  Paper trading only — no live funds involved[/yellow]\n")
 
     try:
@@ -618,6 +625,53 @@ def live(pt_config, sig_config, wl_config, once, poll_minutes, force):
                 _time.sleep(poll_minutes * 60)
         except KeyboardInterrupt:
             console.print("\n[yellow]Stopped.[/yellow]")
+
+
+@main.command(name="rsi2-backtest")
+@click.option("--years", default=12, type=int, help="Years of daily bars to load, including warmup")
+def rsi2_backtest(years):
+    """
+    Replay rsi2_pullback on SPY and QQQ daily bars.
+
+    Backtest only. Does not place an order.
+    """
+    from datetime import timezone
+
+    from signal_engine.data.alpaca_client import AlpacaDataClient
+    from signal_engine.strategies.rsi2_pullback import load_cfg, run_backtest
+
+    pt_cfg = _load_config("paper_trading.yaml")
+    cfg = load_cfg(pt_cfg)
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=int(years * 365.25))
+    try:
+        alpaca = AlpacaDataClient()
+    except EnvironmentError as e:
+        console.print(f"[red]{e}[/red]")
+        sys.exit(1)
+
+    console.print()
+    console.rule("[bold cyan]rsi2_pullback backtest[/bold cyan]")
+    console.print("[yellow]BACKTEST ONLY. This does not read the paper log and does not place an order.[/yellow]")
+    console.print(
+        f"[dim]SPY, QQQ | daily bars | IEX feed | {years} years requested | ${cfg['trade_size']:.0f} notional[/dim]"
+    )
+    with console.status("[bold green]Fetching daily bars..."):
+        frames = alpaca.get_historical_bars(cfg["symbols"], start, end, "1Day")
+    summary = run_backtest(frames, cfg, trade_size=cfg["trade_size"])
+    table = Table(box=box.ROUNDED)
+    table.add_column("Symbol")
+    table.add_column("Trades", justify="right")
+    table.add_column("Win rate", justify="right")
+    table.add_column("P&L", justify="right")
+    for symbol, row in list((summary.get("by_symbol") or {}).items()) + [("SPY+QQQ", summary)]:
+        win = "n/a" if row["win_rate_pct"] is None else f"{row['win_rate_pct']:.2f}%"
+        table.add_row(symbol, str(row["trade_count"]), win, f"${row['pnl_dollars']:,.2f}")
+    console.print(table)
+    console.print(
+        f"[dim]Entries {summary.get('first_entry') or 'n/a'} through {summary.get('last_entry') or 'n/a'}.[/dim]"
+    )
+    console.print("[dim]BACKTEST ONLY — not a live paper result.[/dim]\n")
 
 
 # ─────────────────────────────────────────────────────────────

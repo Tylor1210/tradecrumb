@@ -32,6 +32,7 @@ import pandas as pd
 from signal_engine.market_regime.policy import RegimePolicy
 from signal_engine.market_regime.provider import RegimeProvider
 from signal_engine.market_regime.store import RegimeStore
+from signal_engine.paper_trading.lanes import LaneBookError, opposite_side_held, paper_open_trades
 from signal_engine.paper_trading.orders import (
     client_order_id,
     close_fully,
@@ -298,6 +299,17 @@ class WeeklyCycle:
             if taken + reserved >= self.cfg["max_new_positions_per_week"]:
                 # Leave it TRIGGERED. A working order that never fills must not burn the slot for good.
                 self.log(f"skip: {s['ticker']} — weekly position cap reached")
+                continue
+            intended = "short" if s.get("direction") != "long" else "long"
+            try:
+                paper_trades = paper_open_trades()
+            except LaneBookError:
+                self.log(f"skip: {s['ticker']} {s['direction']} — paper lane book unreadable")
+                continue
+            if opposite_side_held(
+                s["ticker"], intended, paper_trades, self.tracker.get_signals(status="SUBMITTED"),
+            ):
+                self.log(f"skip: {s['ticker']} {s['direction']} — opposite side already open in another lane")
                 continue
             import json as _json
             decision = self.policy.evaluate(s["direction"], _json.loads(s["regime_json"]) if s.get("regime_json") else None)
