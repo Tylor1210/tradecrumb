@@ -34,12 +34,7 @@ These are LaunchAgents, so they run when the `admin` user is logged in. Turn on 
 
 ## Keys
 
-```bash
-cd /Users/admin/Projects/tradecrumb
-cp .env.example .env
-```
-
-Fill these in `.env`. Leave them blank in the example file. Do not commit `.env`.
+Create a gitignored `.env` in `/Users/admin/Projects/tradecrumb` and fill in these variables. Leave a value blank until you have the key. Do not commit `.env`.
 
 | Variable | Used for |
 |---|---|
@@ -47,6 +42,9 @@ Fill these in `.env`. Leave them blank in the example file. Do not commit `.env`
 | `ALPACA_PAPER_SECRET_KEY` | Paper orders |
 | `ALPACA_API_KEY` | Market data |
 | `ALPACA_SECRET_KEY` | Market data |
+| `FINNHUB_API_KEY` | News + sentiment |
+| `NEWSAPI_KEY` | Political news sweep |
+| `POLYGON_API_KEY` | LEAPS options data |
 
 Paper order keys are the Alpaca paper account, not the live brokerage account.
 

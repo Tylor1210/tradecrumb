@@ -34,7 +34,7 @@ if ! UV_BIN="$(find_uv)"; then
 fi
 
 if [[ ! -f "${ROOT}/.env" ]]; then
-  echo "missing ${ROOT}/.env — copy .env.example and fill in the paper keys before loading agents" >&2
+  echo "missing ${ROOT}/.env — create .env and fill in the paper keys before loading agents" >&2
   exit 1
 fi
 
