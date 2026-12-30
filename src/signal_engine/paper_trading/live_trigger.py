@@ -13,14 +13,17 @@ via PaperTradingBroker.
 """
 
 import logging
+import time
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
 from signal_engine.paper_trading.orders import (
+    close_fully,
     composite_entry_id,
     composite_exit_id,
+    final_entry,
     order_is_dead,
     place_order,
     require_fill_price,
@@ -59,6 +62,13 @@ def _report_to_dict(report) -> dict:
 
 class LiveDayTradeTrigger:
     """Signal-driven, fixed-notional paper day trading."""
+
+    # WHY retry here: only the 15:45 run closes day trades, so a close left for
+    # "next time" would be held overnight. Nothing is sent after 16:00, because
+    # that order would wait for the next open. Retries stop a little earlier.
+    EXIT_LIMIT_SEC = 600
+    EXIT_MARGIN_SEC = 20
+    EXIT_RETRY_SEC = 15
 
     def __init__(self, pt_config: dict, sig_config: dict, wl_config: dict):
         from signal_engine.paper_trading.broker import PaperTradingBroker
@@ -159,29 +169,66 @@ class LiveDayTradeTrigger:
     # ── Exit ──────────────────────────────────────────────────────────────
 
     def exit_intraday_positions(self, now: datetime) -> list:
-        closed = []
-        for trade in self.tracker.get_open_trades():
+        closed, waiting = [], self.tracker.get_open_trades()
+        begun = time.monotonic()
+        until_close = (_at(now, *MARKET_CLOSE) - now).total_seconds()
+        last_retry = begun + min(self.EXIT_LIMIT_SEC, until_close - self.EXIT_MARGIN_SEC)
+        closes_at = deadline = begun + until_close
+        while True:
+            done, waiting = self._exit_round(waiting, now, deadline, closes_at)
+            closed += done
+            if not waiting or time.monotonic() + self.EXIT_RETRY_SEC >= last_retry:
+                break
+            time.sleep(self.EXIT_RETRY_SEC)
+            deadline = last_retry
+        for trade in waiting:
+            logger.error("day trade NOT closed, still open: %s", trade["ticker"])
+        return closed
+
+    def _exit_round(self, trades: list, now: datetime, deadline: float, closes_at: float) -> tuple:
+        """Try to close each trade once, starting none after `deadline`. Returns the closed ones and those worth trying again."""
+        closed, waiting = [], []
+        for trade in trades:
             if trade.get("hold_period") != "intraday":
                 continue
             qty = float(trade.get("qty") or 0)
             if qty <= 0:
                 logger.warning("skip_reason=no lane qty to close ticker=%s", trade["ticker"])
                 continue
+            if time.monotonic() >= deadline:
+                waiting.append(trade)
+                continue
             direction = "short" if trade.get("recommendation") == "SHORT" else "long"
             try:
                 if not trade.get("entry_price"):
                     logger.warning("skip_reason=entry fill not recorded ticker=%s", trade["ticker"])
                     continue
-                order = place_order(
+                # A day trade's id is its opening order's id.
+                entry = final_entry(self.broker, trade["trade_id"], qty, float(trade["entry_price"]))
+                if entry is None:
+                    logger.warning("skip_reason=entry still filling ticker=%s", trade["ticker"])
+                    waiting.append(trade)
+                    continue
+                if entry != (qty, float(trade["entry_price"])):
+                    qty = entry[0]
+                    self.tracker.update_fill(trade["trade_id"], entry[1], qty, round(qty * entry[1], 2))
+                    trade = {**trade, "qty": qty, "entry_price": entry[1]}      # a retry starts from the corrected count
+
+                def send(cid, left, trade=trade, direction=direction):
+                    # Checked per order: the lookups before it can be slow.
+                    if time.monotonic() >= closes_at:
+                        raise RuntimeError("market closed before the closing order was sent")
+                    return self.broker.close_opened_qty(trade["ticker"], left, direction, client_order_id=cid)
+
+                exit_price = close_fully(
                     self.broker,
-                    lambda cid, trade=trade, qty=qty, direction=direction: self.broker.close_opened_qty(
-                        trade["ticker"], qty, direction, client_order_id=cid,
-                    ),
+                    send,
                     composite_exit_id(trade["trade_id"]),
+                    qty,
                 )
-                exit_price = require_fill_price(order)
                 if exit_price is None:
-                    logger.warning("skip_reason=no fill price on exit ticker=%s", trade["ticker"])
+                    logger.warning("skip_reason=exit not finished ticker=%s", trade["ticker"])
+                    waiting.append(trade)
                     continue
                 outcome = self.tracker.log_exit(
                     trade["trade_id"], now, exit_price, notes="auto-exit: intraday close"
@@ -192,7 +239,8 @@ class LiveDayTradeTrigger:
                     gov.evaluate_pause(trade.get("strategy") or "composite_day", now)
             except Exception as e:
                 logger.warning("Exit failed for %s: %s", trade["ticker"], e)
-        return closed
+                waiting.append(trade)
+        return closed, waiting
 
     # ── Entry ─────────────────────────────────────────────────────────────
 
@@ -394,15 +442,24 @@ class LiveDayTradeTrigger:
             result["exited"].extend(manage_open_positions(self, now))
         except Exception as exc:
             logger.warning("rsi2_pullback manage failed: %s", exc)
+        # The 15:45 run can spend several minutes retrying day-trade closes.
+        # RSI(2) entries and close-window exits have to run while 15:45-15:55 ET
+        # is still open, so the entry check goes before that retry loop.
         if not force and is_near_close(now):
-            result["exited"].extend(self.exit_intraday_positions(now))
+            try:
+                from signal_engine.strategies.rsi2_pullback import maybe_enter
+
+                result["entered"].extend(maybe_enter(self, now))
+            except Exception as exc:
+                logger.warning("rsi2_pullback entry pass failed: %s", exc)
+            result["exited"].extend(self.exit_intraday_positions(datetime.now(MARKET_TZ)))
         else:
             result["entered"].extend(self.enter_new_trades(now))
-        try:
-            from signal_engine.strategies.rsi2_pullback import maybe_enter
+            try:
+                from signal_engine.strategies.rsi2_pullback import maybe_enter
 
-            result["entered"].extend(maybe_enter(self, now))
-        except Exception as exc:
-            logger.warning("rsi2_pullback entry pass failed: %s", exc)
+                result["entered"].extend(maybe_enter(self, now))
+            except Exception as exc:
+                logger.warning("rsi2_pullback entry pass failed: %s", exc)
 
         return result

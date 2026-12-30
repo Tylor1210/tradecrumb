@@ -20,6 +20,8 @@ from typing import Optional
 
 from dotenv import load_dotenv
 
+from signal_engine.paper_trading.orders import order_is_filling
+
 load_dotenv()
 
 logger = logging.getLogger(__name__)
@@ -31,6 +33,9 @@ _PAPER_BASE_URL = "https://paper-api.alpaca.markets"
 # is the broker's filled_avg_price rather than a zero placeholder.
 _FILL_ATTEMPTS = 8
 _FILL_DELAY_SEC = 0.25
+# WHY longer: the first piece already has a price, but the rest can take several
+# seconds. Recording only that piece left shares behind when the lane closed.
+_PARTIAL_ATTEMPTS = 60
 
 
 class PaperTradingBroker:
@@ -190,9 +195,9 @@ class PaperTradingBroker:
         return self._with_fill(self._client.submit_order(request))
 
     def _with_fill(self, order) -> dict:
-        """Return the order dict, polling until filled_avg_price is present."""
+        """Return the order dict, polling until every piece of the order has filled."""
         result = self._order_to_dict(order)
-        if result.get("filled_avg_price"):
+        if result.get("filled_avg_price") and not order_is_filling(result):
             return result
         order_id = result.get("id")
         if not order_id:
@@ -200,7 +205,9 @@ class PaperTradingBroker:
         delay = getattr(self, "_fill_delay_sec", _FILL_DELAY_SEC)
         attempts = getattr(self, "_fill_attempts", _FILL_ATTEMPTS)
         last = result
-        for _ in range(attempts):
+        tries = 0
+        while tries < (_PARTIAL_ATTEMPTS if order_is_filling(last) else attempts):
+            tries += 1
             if delay:
                 time.sleep(delay)
             try:
@@ -208,7 +215,7 @@ class PaperTradingBroker:
             except Exception as exc:
                 logger.warning("fill poll failed for %s: %s", order_id, exc)
                 continue
-            if last.get("filled_avg_price"):
+            if last.get("filled_avg_price") and not order_is_filling(last):
                 return last
             status = str(last.get("status") or "").lower()
             if any(word in status for word in ("cancel", "reject", "expire")):
@@ -224,6 +231,14 @@ class PaperTradingBroker:
             return self._with_fill(getter(client_order_id))
         except Exception as exc:
             logger.warning("could not load order %s: %s", client_order_id, exc)
+            return None
+
+    def get_order(self, order_id: str) -> Optional[dict]:
+        """The order as the broker has it now, or None when it cannot be read."""
+        try:
+            return self._order_to_dict(self._client.get_order_by_id(order_id))
+        except Exception as exc:
+            logger.warning("could not read order %s: %s", order_id, exc)
             return None
 
     def get_positions(self) -> list[dict]:
