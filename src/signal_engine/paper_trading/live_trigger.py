@@ -19,12 +19,14 @@ from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+from signal_engine.paper_trading.lanes import opposite_side_held, weekend_submitted
 from signal_engine.paper_trading.orders import (
     close_fully,
     composite_entry_id,
     composite_exit_id,
     final_entry,
     order_is_dead,
+    order_is_filling,
     place_order,
     require_fill_price,
     share_qty,
@@ -257,11 +259,18 @@ class LiveDayTradeTrigger:
             return []
 
         reports, last_prices = self._compute_signals(now)
+        weekend = weekend_submitted()
         long_candidates = [
-            r for r in reports if r.composite_score >= self.execution_threshold and r.ticker not in open_tickers
+            r for r in reports
+            if r.composite_score >= self.execution_threshold
+            and r.ticker not in open_tickers
+            and not opposite_side_held(r.ticker, "long", open_trades, weekend)
         ]
         short_candidates = [
-            r for r in reports if r.composite_score <= -self.execution_threshold and r.ticker not in open_tickers
+            r for r in reports
+            if r.composite_score <= -self.execution_threshold
+            and r.ticker not in open_tickers
+            and not opposite_side_held(r.ticker, "short", open_trades, weekend)
         ]
         long_candidates.sort(key=lambda r: r.composite_score, reverse=True)
         short_candidates.sort(key=lambda r: r.composite_score)
@@ -417,6 +426,8 @@ class LiveDayTradeTrigger:
                 continue
             if order_is_dead(order) and not require_fill_price(order):
                 self.tracker.abandon_open(trade["trade_id"], "entry order ended without a fill")
+                continue
+            if order_is_filling(order):
                 continue
             price = require_fill_price(order)
             qty = share_qty(order, trade.get("notional"))

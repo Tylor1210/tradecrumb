@@ -17,8 +17,12 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from signal_engine.paper_trading.lanes import opposite_side_held, weekend_submitted
 from signal_engine.paper_trading.orders import (
+    close_fully,
+    final_entry,
     order_is_dead,
+    order_is_filling,
     place_order,
     require_fill_price,
     rsi2_entry_id,
@@ -313,6 +317,9 @@ def maybe_enter(trigger, now: datetime) -> list:
         if _held(trigger, symbol):
             logger.info("skip_reason=lane already holds ticker ticker=%s", symbol)
             continue
+        if opposite_side_held(symbol, "long", trigger.tracker.get_open_trades(), weekend_submitted()):
+            logger.info("skip_reason=opposite side already open ticker=%s", symbol)
+            continue
         frame = daily.get(symbol)
         if frame is None or getattr(frame, "empty", True):
             continue
@@ -362,7 +369,7 @@ def _submit(trigger, symbol, price, cfg, now, gov, account) -> Optional[dict]:
         logger.warning("skip_reason=entry order ended without a fill ticker=%s", symbol)
         return None
     breakdown = {"strategy": STRATEGY, "stop_pct": cfg["stop_pct"], "mark": price}
-    if entry_price is None:
+    if entry_price is None or order_is_filling(order):
         trigger.tracker.log_entry(
             ticker=symbol, signal_date=now, entry_date=now, entry_price=None,
             qty=float(order.get("qty") or 0), notional=trade_size, recommendation="BUY",
@@ -448,16 +455,28 @@ def _close(trigger, trade: dict, now: datetime, reason: str) -> Optional[dict]:
     if qty <= 0 or not trade.get("entry_price"):
         logger.warning("skip_reason=no lane qty to close ticker=%s", trade.get("ticker"))
         return None
-    order = place_order(
+    entry = final_entry(trigger.broker, trade.get("trade_id"), qty, float(trade["entry_price"]))
+    if entry is None:
+        logger.warning("skip_reason=entry still filling ticker=%s", trade.get("ticker"))
+        return None
+    if entry != (qty, float(trade["entry_price"])):
+        qty = entry[0]
+        trigger.tracker.update_fill(trade["trade_id"], entry[1], qty, round(qty * entry[1], 2))
+        trade = {**trade, "qty": qty, "entry_price": entry[1]}
+
+    def send(cid, left, trade=trade):
+        return trigger.broker.close_opened_qty(
+            trade["ticker"], left, "long", client_order_id=cid,
+        )
+
+    exit_price = close_fully(
         trigger.broker,
-        lambda cid, trade=trade, qty=qty: trigger.broker.close_opened_qty(
-            trade["ticker"], qty, "long", client_order_id=cid,
-        ),
+        send,
         rsi2_exit_id(str(trade["trade_id"])),
+        qty,
     )
-    exit_price = require_fill_price(order)
     if exit_price is None:
-        logger.warning("skip_reason=no fill price on exit ticker=%s", trade.get("ticker"))
+        logger.warning("skip_reason=exit not finished ticker=%s", trade.get("ticker"))
         return None
     outcome = trigger.tracker.log_exit(trade["trade_id"], now, exit_price, notes=f"auto-exit: {reason}")
     gov = getattr(trigger, "governance", None)

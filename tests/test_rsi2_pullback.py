@@ -226,6 +226,8 @@ def test_stop_closes_only_the_lane_quantity(monkeypatch):
     }
     trigger.tracker.get_open_trades.return_value = [trade]
     trigger.tracker.log_exit.return_value = -6.0
+    trigger.broker.get_order.return_value = None
+    trigger.broker.get_order_by_client_id.return_value = None
     trigger.broker.close_opened_qty.return_value = {"filled_avg_price": 94.0, "qty": 4, "status": "filled"}
     idx = pd.bdate_range("2026-12-04", periods=2, tz=ET)
     daily = pd.DataFrame({
@@ -260,9 +262,109 @@ def test_day_trade_flatten_leaves_the_multi_day_hold_open():
             "qty": 1, "recommendation": "BUY", "entry_price": 100.0, "trade_id": "day-1",
         },
     ]
+    trigger.broker.get_order.return_value = None
+    trigger.broker.get_order_by_client_id.return_value = None
     trigger.broker.close_opened_qty.return_value = {"filled_avg_price": 101.0, "qty": 1, "status": "filled"}
 
     closed = trigger.exit_intraday_positions(WHEN)
 
     assert [row["ticker"] for row in closed] == ["AAPL"]
     trigger.governance.evaluate_pause.assert_called_once_with("composite_day", WHEN)
+
+
+def test_opposite_side_lot_blocks_the_rsi2_entry(monkeypatch):
+    trigger = _trigger()
+    trigger.tracker.get_open_trades.return_value = [
+        {"ticker": "SPY", "strategy": "composite_day", "recommendation": "SHORT"},
+    ]
+    monkeypatch.setattr(rsi2, "fetch_daily", lambda *args, **kwargs: {"SPY": pd.DataFrame({"close": [1.0]})})
+    monkeypatch.setattr(rsi2, "fetch_marks", lambda *args, **kwargs: {"SPY": 400.0})
+    monkeypatch.setattr(
+        rsi2, "_signal_row",
+        lambda df, price, now, cfg: pd.Series({"rsi": 4.0, "sma_trend": 300.0, "close": 400.0, "sma_exit": 390.0}),
+    )
+
+    assert rsi2.maybe_enter(trigger, WHEN) == []
+    trigger.broker.submit_market_buy.assert_not_called()
+
+
+def test_partial_entry_stays_pending_until_every_share_fills(monkeypatch):
+    trigger = _trigger()
+    monkeypatch.setattr(rsi2, "fetch_daily", lambda *args, **kwargs: {"SPY": pd.DataFrame({"close": [1.0]})})
+    monkeypatch.setattr(rsi2, "fetch_marks", lambda *args, **kwargs: {"SPY": 400.0})
+    monkeypatch.setattr(
+        rsi2, "_signal_row",
+        lambda df, price, now, cfg: pd.Series({"rsi": 4.0, "sma_trend": 300.0, "close": 400.0, "sma_exit": 390.0}),
+    )
+    trigger.broker.submit_market_buy.return_value = {
+        "id": "order-rsi2-p", "filled_avg_price": 400.0, "filled_qty": 1.0, "qty": 1.0,
+        "status": "partially_filled", "newly_sent": True,
+    }
+
+    entered = rsi2.maybe_enter(trigger, WHEN)
+
+    assert entered == []
+    logged = trigger.tracker.log_entry.call_args.kwargs
+    assert logged["entry_price"] is None
+    assert logged["strategy"] == "rsi2_pullback"
+
+
+def test_exit_closes_every_share_after_a_partial_fill(monkeypatch):
+    trigger = _trigger()
+    opened = WHEN - pd.Timedelta(days=3)
+    trade = {
+        "trade_id": "rsi-partial",
+        "ticker": "QQQ",
+        "strategy": "rsi2_pullback",
+        "recommendation": "BUY",
+        "hold_period": "swing",
+        "qty": 2,
+        "entry_price": 100.0,
+        "entry_date": opened.isoformat(),
+    }
+    trigger.tracker.get_open_trades.return_value = [trade]
+    trigger.tracker.log_exit.return_value = -6.0
+    trigger.broker.get_order.return_value = {
+        "status": "filled", "filled_qty": 4.0, "filled_avg_price": 100.0,
+    }
+    trigger.broker.get_order_by_client_id.return_value = None
+    trigger.broker.close_opened_qty.side_effect = [
+        {"filled_avg_price": 94.0, "filled_qty": 1.5, "qty": 1.5, "status": "canceled"},
+        {"filled_avg_price": 94.0, "filled_qty": 2.5, "qty": 2.5, "status": "filled"},
+    ]
+    idx = pd.bdate_range("2026-12-04", periods=2, tz=ET)
+    daily = pd.DataFrame({
+        "open": [100.0, 97.0],
+        "high": [101.0, 98.0],
+        "low": [99.0, 93.0],
+        "close": [100.0, 96.0],
+        "volume": [1, 1],
+    }, index=idx)
+    monkeypatch.setattr(rsi2, "fetch_daily", lambda *args, **kwargs: {"QQQ": daily})
+    monkeypatch.setattr(rsi2, "fetch_marks", lambda *args, **kwargs: {"QQQ": 96.0})
+
+    closed = rsi2.manage_open_positions(trigger, WHEN)
+
+    assert closed[0]["ticker"] == "QQQ"
+    trigger.tracker.update_fill.assert_called_once_with("rsi-partial", 100.0, 4.0, 400.0)
+    assert [call.args[1] for call in trigger.broker.close_opened_qty.call_args_list] == [4.0, 2.5]
+    trigger.tracker.log_exit.assert_called_once()
+
+
+def test_close_run_checks_rsi2_before_day_trade_retries(monkeypatch):
+    from signal_engine.paper_trading import live_trigger
+
+    trigger = _trigger()
+    order = []
+    trigger._refresh_pending_entries = lambda: None
+    trigger.enter_new_trades = lambda now: order.append("day-enter") or []
+    trigger.exit_intraday_positions = lambda now: order.append("flatten") or []
+    monkeypatch.setattr(rsi2, "manage_open_positions", lambda trigger, now: order.append("rsi2-manage") or [])
+    monkeypatch.setattr(rsi2, "maybe_enter", lambda trigger, now: order.append(("rsi2-enter", now.hour, now.minute)) or [])
+    monkeypatch.setattr(live_trigger, "datetime", type("D", (), {
+        "now": staticmethod(lambda tz=None: WHEN),
+    }))
+
+    trigger.run_once()
+
+    assert order == ["rsi2-manage", ("rsi2-enter", 15, 50), "flatten"]

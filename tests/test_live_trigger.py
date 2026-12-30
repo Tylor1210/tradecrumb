@@ -164,6 +164,17 @@ class TestBuyingPower:
         assert seen == [1500.0, 500.0]
 
 
+def test_opposite_side_rsi2_lot_blocks_a_composite_short(monkeypatch):
+    trigger = _make_trigger()
+    trigger.tracker.get_open_trades.return_value = [
+        {"ticker": "SPY", "strategy": "rsi2_pullback", "recommendation": "BUY"},
+    ]
+    monkeypatch.setattr(trigger, "_compute_signals", lambda now: ([_report("SPY", -0.9)], {"SPY": 100.0}))
+
+    assert trigger.enter_new_trades(WHEN) == []
+    trigger.broker.submit_market_short.assert_not_called()
+
+
 def test_another_lanes_position_does_not_block_the_ticker_but_uses_a_slot(monkeypatch):
     trigger = _make_trigger({"max_positions": 2})
     trigger.tracker.get_open_trades.return_value = [
