@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from signal_engine.paper_trading.lanes import opposite_side_held, weekend_submitted
+from signal_engine.paper_trading.lanes import LaneBookError, opposite_side_held, weekend_submitted
 from signal_engine.paper_trading.orders import (
     close_fully,
     composite_entry_id,
@@ -259,7 +259,11 @@ class LiveDayTradeTrigger:
             return []
 
         reports, last_prices = self._compute_signals(now)
-        weekend = weekend_submitted()
+        try:
+            weekend = weekend_submitted()
+        except LaneBookError:
+            logger.warning("skip_reason=weekly lane book unreadable")
+            return []
         long_candidates = [
             r for r in reports
             if r.composite_score >= self.execution_threshold

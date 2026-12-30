@@ -16,6 +16,10 @@ from typing import Iterable, Optional
 logger = logging.getLogger(__name__)
 
 
+class LaneBookError(Exception):
+    """The other lane's book exists but could not be read."""
+
+
 def trade_side(trade: dict) -> str:
     rec = str(trade.get("recommendation") or trade.get("direction") or "BUY").upper()
     if rec in {"SHORT", "SELL", "S"}:
@@ -46,7 +50,7 @@ def opposite_side_held(
 
 
 def weekend_submitted(db_path: Optional[Path] = None) -> list:
-    """Open weekly-lane lots, or an empty list when that book is not on disk."""
+    """Open weekly-lane lots. Missing book means none. A read error raises."""
     from signal_engine.weekend_swing.tracker import DEFAULT_DB_PATH, WeekendSwingTracker
 
     path = Path(db_path) if db_path is not None else Path(DEFAULT_DB_PATH)
@@ -56,11 +60,11 @@ def weekend_submitted(db_path: Optional[Path] = None) -> list:
         return WeekendSwingTracker(path).get_signals(status="SUBMITTED")
     except Exception as exc:
         logger.warning("could not read weekly-lane positions: %s", exc)
-        return []
+        raise LaneBookError("weekly-lane book unreadable") from exc
 
 
 def paper_open_trades(db_path: Optional[Path] = None) -> list:
-    """Open day-trade and RSI(2) lots, or an empty list when that book is not on disk."""
+    """Open day-trade and RSI(2) lots. Missing book means none. A read error raises."""
     from signal_engine.paper_trading.tracker import DEFAULT_DB_PATH, TradeTracker
 
     path = Path(db_path) if db_path is not None else Path(DEFAULT_DB_PATH)
@@ -70,4 +74,4 @@ def paper_open_trades(db_path: Optional[Path] = None) -> list:
         return TradeTracker(path).get_open_trades()
     except Exception as exc:
         logger.warning("could not read paper-lane positions: %s", exc)
-        return []
+        raise LaneBookError("paper-lane book unreadable") from exc

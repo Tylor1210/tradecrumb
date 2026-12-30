@@ -17,8 +17,9 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from signal_engine.paper_trading.lanes import opposite_side_held, weekend_submitted
+from signal_engine.paper_trading.lanes import LaneBookError, opposite_side_held, weekend_submitted
 from signal_engine.paper_trading.orders import (
+    client_order_id,
     close_fully,
     final_entry,
     order_is_dead,
@@ -310,14 +311,20 @@ def maybe_enter(trigger, now: datetime) -> list:
     if account is None and gov is not None:
         snapshot = getattr(trigger, "_account_snapshot", None)
         account = snapshot() if snapshot else None
+    try:
+        weekend = weekend_submitted()
+    except LaneBookError:
+        logger.warning("skip_reason=weekly lane book unreadable")
+        return []
     entered = []
+    used = 0
     for symbol in symbols:
-        if len(entered) >= slots:
+        if used >= slots:
             break
         if _held(trigger, symbol):
             logger.info("skip_reason=lane already holds ticker ticker=%s", symbol)
             continue
-        if opposite_side_held(symbol, "long", trigger.tracker.get_open_trades(), weekend_submitted()):
+        if opposite_side_held(symbol, "long", trigger.tracker.get_open_trades(), weekend):
             logger.info("skip_reason=opposite side already open ticker=%s", symbol)
             continue
         frame = daily.get(symbol)
@@ -337,7 +344,10 @@ def maybe_enter(trigger, now: datetime) -> list:
         except Exception as exc:
             logger.warning("rsi2_pullback entry failed for %s: %s", symbol, exc)
             continue
-        if recorded is not None and not recorded.get("pending"):
+        if recorded is None:
+            continue
+        used += 1
+        if not recorded.get("pending"):
             entered.append(recorded)
     return entered
 
@@ -406,21 +416,48 @@ def manage_open_positions(trigger, now: datetime) -> list:
     symbols = sorted({trade["ticker"] for trade in trades})
     start = to_et(now) - pd.Timedelta(days=30)
     end = to_et(now).to_pydatetime()
+    daily, marks = {}, {}
     try:
         daily = fetch_daily(trigger, symbols, (to_et(now) - pd.Timedelta(days=420)).to_pydatetime(), end)
         marks = fetch_marks(trigger, symbols, start.to_pydatetime(), end)
     except Exception as exc:
         logger.warning("rsi2_pullback exit bars failed: %s", exc)
-        return []
     closed = []
     for trade in trades:
-        reason = _exit_reason(trade, daily.get(trade["ticker"]), marks.get(trade["ticker"]), now, cfg)
+        reason = None
+        if daily or marks:
+            reason = _exit_reason(trade, daily.get(trade["ticker"]), marks.get(trade["ticker"]), now, cfg)
+        if reason is None and _exit_started(trigger, trade):
+            reason = "resume"
         if reason is None:
             continue
         result = _close(trigger, trade, now, reason)
         if result:
             closed.append(result)
     return closed
+
+
+def _exit_ids(trade_id: str):
+    base = rsi2_exit_id(str(trade_id))
+    yield base
+    for n in range(2, 9):
+        yield client_order_id(base, str(n))
+
+
+def _exit_started(trigger, trade: dict) -> bool:
+    """True when a closing order for this trade is already at the broker."""
+    getter = getattr(trigger.broker, "get_order_by_client_id", None)
+    if getter is None:
+        return False
+    for cid in _exit_ids(trade["trade_id"]):
+        try:
+            order = getter(cid)
+        except Exception as exc:
+            logger.warning("rsi2_pullback exit lookup failed for %s: %s", trade.get("ticker"), exc)
+            return True
+        if isinstance(order, dict):
+            return True
+    return False
 
 
 def _exit_reason(trade: dict, df: Optional[pd.DataFrame], price: Optional[float], now, cfg: dict) -> Optional[str]:

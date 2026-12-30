@@ -32,7 +32,7 @@ import pandas as pd
 from signal_engine.market_regime.policy import RegimePolicy
 from signal_engine.market_regime.provider import RegimeProvider
 from signal_engine.market_regime.store import RegimeStore
-from signal_engine.paper_trading.lanes import opposite_side_held, paper_open_trades
+from signal_engine.paper_trading.lanes import LaneBookError, opposite_side_held, paper_open_trades
 from signal_engine.paper_trading.orders import (
     client_order_id,
     close_fully,
@@ -301,8 +301,13 @@ class WeeklyCycle:
                 self.log(f"skip: {s['ticker']} — weekly position cap reached")
                 continue
             intended = "short" if s.get("direction") != "long" else "long"
+            try:
+                paper_trades = paper_open_trades()
+            except LaneBookError:
+                self.log(f"skip: {s['ticker']} {s['direction']} — paper lane book unreadable")
+                continue
             if opposite_side_held(
-                s["ticker"], intended, paper_open_trades(), self.tracker.get_signals(status="SUBMITTED"),
+                s["ticker"], intended, paper_trades, self.tracker.get_signals(status="SUBMITTED"),
             ):
                 self.log(f"skip: {s['ticker']} {s['direction']} — opposite side already open in another lane")
                 continue

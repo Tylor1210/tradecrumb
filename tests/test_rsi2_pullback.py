@@ -368,3 +368,86 @@ def test_close_run_checks_rsi2_before_day_trade_retries(monkeypatch):
     trigger.run_once()
 
     assert order == ["rsi2-manage", ("rsi2-enter", 15, 50), "flatten"]
+
+
+def test_pending_entry_uses_a_position_slot(monkeypatch):
+    trigger = _trigger()
+    trigger.max_positions = 1
+    monkeypatch.setattr(
+        rsi2, "fetch_daily",
+        lambda *args, **kwargs: {"SPY": pd.DataFrame({"close": [1.0]}), "QQQ": pd.DataFrame({"close": [1.0]})},
+    )
+    monkeypatch.setattr(rsi2, "fetch_marks", lambda *args, **kwargs: {"SPY": 400.0, "QQQ": 300.0})
+    monkeypatch.setattr(
+        rsi2, "_signal_row",
+        lambda df, price, now, cfg: pd.Series({"rsi": 4.0, "sma_trend": 300.0, "close": 400.0, "sma_exit": 390.0}),
+    )
+    trigger.broker.submit_market_buy.return_value = {
+        "id": "order-rsi2-p", "filled_avg_price": 400.0, "filled_qty": 1.0, "qty": 1.0,
+        "status": "partially_filled", "newly_sent": True,
+    }
+
+    assert rsi2.maybe_enter(trigger, WHEN) == []
+    trigger.broker.submit_market_buy.assert_called_once()
+    assert trigger.broker.submit_market_buy.call_args.args[0] == "SPY"
+
+
+def test_unfinished_exit_is_resumed_the_next_morning(monkeypatch):
+    trigger = _trigger()
+    opened = WHEN - pd.Timedelta(days=3)
+    trade = {
+        "trade_id": "rsi-resume",
+        "ticker": "SPY",
+        "strategy": "rsi2_pullback",
+        "recommendation": "BUY",
+        "hold_period": "swing",
+        "qty": 2,
+        "entry_price": 100.0,
+        "entry_date": opened.isoformat(),
+    }
+    trigger.tracker.get_open_trades.return_value = [trade]
+    trigger.tracker.log_exit.return_value = 1.0
+    trigger.broker.get_order.return_value = {
+        "status": "filled", "filled_qty": 2.0, "filled_avg_price": 100.0,
+    }
+    filled_exit = {"status": "filled", "filled_qty": 2.0, "qty": 2.0, "filled_avg_price": 101.0}
+
+    def lookup(cid):
+        if cid == rsi2_exit_id("rsi-resume"):
+            return filled_exit
+        return None
+
+    trigger.broker.get_order_by_client_id.side_effect = lookup
+    idx = pd.bdate_range("2026-12-04", periods=2, tz=ET)
+    daily = pd.DataFrame({
+        "open": [100.0, 101.0],
+        "high": [101.0, 102.0],
+        "low": [99.0, 100.0],
+        "close": [100.0, 101.0],
+        "volume": [1, 1],
+    }, index=idx)
+    monkeypatch.setattr(rsi2, "fetch_daily", lambda *args, **kwargs: {"SPY": daily})
+    monkeypatch.setattr(rsi2, "fetch_marks", lambda *args, **kwargs: {"SPY": 101.0})
+
+    closed = rsi2.manage_open_positions(trigger, WHEN.replace(hour=10, minute=30))
+
+    assert closed[0]["ticker"] == "SPY"
+    trigger.broker.close_opened_qty.assert_not_called()
+    trigger.tracker.log_exit.assert_called_once()
+    assert trigger.tracker.log_exit.call_args.kwargs["notes"] == "auto-exit: resume"
+
+
+def test_unreadable_weekly_book_blocks_rsi2_entry(monkeypatch):
+    from signal_engine.paper_trading.lanes import LaneBookError
+
+    trigger = _trigger()
+    monkeypatch.setattr(rsi2, "fetch_daily", lambda *args, **kwargs: {"SPY": pd.DataFrame({"close": [1.0]})})
+    monkeypatch.setattr(rsi2, "fetch_marks", lambda *args, **kwargs: {"SPY": 400.0})
+    monkeypatch.setattr(
+        rsi2, "_signal_row",
+        lambda df, price, now, cfg: pd.Series({"rsi": 4.0, "sma_trend": 300.0, "close": 400.0, "sma_exit": 390.0}),
+    )
+    monkeypatch.setattr(rsi2, "weekend_submitted", lambda: (_ for _ in ()).throw(LaneBookError("unreadable")))
+
+    assert rsi2.maybe_enter(trigger, WHEN) == []
+    trigger.broker.submit_market_buy.assert_not_called()
