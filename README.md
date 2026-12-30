@@ -44,10 +44,7 @@ uv sync
 
 ### 2. Configure API keys
 
-```bash
-cp .env.example .env
-# Now edit .env with your real credentials
-```
+Create a gitignored `.env` in the repo root and set the variables below. Leave a value blank until you have the key. Do not commit `.env` or any `.env.*` file.
 
 | Variable | Where to get it | Required for |
 |----------|----------------|--------------|
